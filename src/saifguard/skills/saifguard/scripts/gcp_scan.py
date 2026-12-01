@@ -1,53 +1,60 @@
 #!/usr/bin/env python3
 """SAIFGuard Deterministic GCP Project Security Scanner & Payload Compressor.
 
-Discovers GCP resources, IAM policies, and Model Armor configurations via Cloud Asset
-Inventory (Python SDK or zero-dependency `gcloud` CLI fallback). Evaluates deterministic
-SAIF & OWASP LLM security rules, builds clickable GCP Console URLs, and compresses
+Discovers GCP resources, IAM policies, and Model Armor configurations via Cloud
+Asset
+Inventory (Python SDK or zero-dependency `gcloud` CLI fallback). Evaluates
+deterministic
+SAIF & OWASP LLM security rules, builds clickable GCP Console URLs, and
+compresses
 the topology payload by >90% for downstream LLM evaluation.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import datetime
+import importlib
 import json
 import os
+import pathlib
 import re
+import ssl
 import subprocess
 import sys
+from typing import Any
 import urllib.error
 import urllib.request
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any
 
 
-@dataclass
+@dataclasses.dataclass
 class SAIFFinding:
-    rule_id: str
-    severity: str  # CRITICAL, HIGH, MEDIUM, LOW
-    saif_pillar: str
-    owasp_category: str
-    category: str
-    title: str
-    description: str
-    remediation: str
-    location: str
-    url: str = ""
-    file_path: str = ""
-    line_number: int = 0
-    message: str = ""
-    snippet: str = ""
+  """Single deterministic GCP SAIF security finding."""
 
-    def __post_init__(self):
-        if not self.message:
-            self.message = self.description
-        if not self.file_path:
-            self.file_path = self.location
+  rule_id: str
+  severity: str  # CRITICAL, HIGH, MEDIUM, LOW
+  saif_pillar: str
+  owasp_category: str
+  category: str
+  title: str
+  description: str
+  remediation: str
+  location: str
+  url: str = ""
+  file_path: str = ""
+  line_number: int = 0
+  message: str = ""
+  snippet: str = ""
+
+  def __post_init__(self):
+    if not self.message:
+      self.message = self.description
+    if not self.file_path:
+      self.file_path = self.location
 
 
-AI_SECURITY_ASSET_TYPES = [
+AI_SECURITY_ASSET_TYPES: tuple[str, ...] = (
     "iam.googleapis.com/ServiceAccountKey",
     "iam.googleapis.com/ServiceAccount",
     "compute.googleapis.com/Route",
@@ -87,9 +94,9 @@ AI_SECURITY_ASSET_TYPES = [
     "secretmanager.googleapis.com/Secret",
     "cloudkms.googleapis.com/CryptoKey",
     "apigateway.googleapis.com/Gateway",
-]
+)
 
-STRIP_METADATA_KEYS = {
+STRIP_METADATA_KEYS: frozenset[str] = frozenset({
     "etag",
     "selfLink",
     "metageneration",
@@ -102,755 +109,1449 @@ STRIP_METADATA_KEYS = {
     "parentFullResourceName",
     "parentAssetType",
     "kind",
-}
+})
+
+_CLOUD_RUN_SERVICE_RE = re.compile(r"/locations/([^/]+)/services/([^/]+)")
+_REGIONAL_BACKEND_RE = re.compile(r"/regions/([^/]+)/")
+_DEFAULT_MODEL_ARMOR_REGIONS: tuple[str, ...] = ("us-central1", "europe-west1")
+_MODEL_ARMOR_SUPPORTED_REGIONS: frozenset[str] = frozenset({
+    "us-central1",
+    "us-east1",
+    "us-east4",
+    "us-east7",
+    "us-west1",
+    "europe-west1",
+    "europe-west2",
+    "europe-west3",
+    "europe-west4",
+    "europe-west8",
+    "europe-west9",
+    "europe-southwest1",
+    "asia-east1",
+    "asia-northeast1",
+    "asia-northeast3",
+    "asia-south1",
+    "asia-southeast1",
+    "asia-southeast2",
+    "australia-southeast1",
+    "australia-southeast2",
+    "northamerica-northeast1",
+    "northamerica-northeast2",
+    "southamerica-east1",
+})
+_OPTIONAL_GCP_SDK_ERRORS: tuple[tuple[str, str], ...] = (
+    ("google.api_core.exceptions", "GoogleAPIError"),
+    ("google.auth.exceptions", "GoogleAuthError"),
+    ("grpc", "RpcError"),
+)
 
 
-def build_console_url(asset_type: str, resource_name: str, project_id: str) -> str:
-    """Deterministically generate a clickable Google Cloud Console URL for a resource."""
-    short_name = resource_name.split("/")[-1]
-    if "storage.googleapis.com/Bucket" in asset_type:
-        return f"https://console.cloud.google.com/storage/browser/{short_name}?project={project_id}"
-    if "run.googleapis.com/Service" in asset_type:
-        m = re.search(r"/locations/([^/]+)/services/([^/]+)", resource_name)
-        if m:
-            return f"https://console.cloud.google.com/run/detail/{m.group(1)}/{m.group(2)}/metrics?project={project_id}"
-        return f"https://console.cloud.google.com/run?project={project_id}"
-    if "sqladmin.googleapis.com/Instance" in asset_type:
-        return f"https://console.cloud.google.com/sql/instances/{short_name}/overview?project={project_id}"
-    if "bigquery.googleapis.com/Dataset" in asset_type:
-        return f"https://console.cloud.google.com/bigquery?project={project_id}&d={short_name}&p={project_id}&page=dataset"
-    if "compute.googleapis.com/BackendService" in asset_type:
-        return f"https://console.cloud.google.com/net-services/loadbalancing/backends/details/http/{short_name}?project={project_id}"
-    if "compute.googleapis.com/SecurityPolicy" in asset_type:
-        return f"https://console.cloud.google.com/net-security/securitypolicies/details/{short_name}?project={project_id}"
-    if "iam.googleapis.com/ServiceAccount" in asset_type:
-        return f"https://console.cloud.google.com/iam-admin/serviceaccounts?project={project_id}"
-    if "aiplatform.googleapis.com" in asset_type:
-        return f"https://console.cloud.google.com/vertex-ai/endpoints?project={project_id}"
-    if "cloudresourcemanager.googleapis.com/Project" in asset_type:
-        return f"https://console.cloud.google.com/iam-admin/iam?project={project_id}"
-    return f"https://console.cloud.google.com/home/dashboard?project={project_id}"
+def _is_active_floor_setting(setting: Any) -> bool:
+  """Returns True when a Model Armor floorSetting enforces non-empty filters."""
+  if not isinstance(setting, dict):
+    return False
+  enforced = setting.get("enableFloorSettingEnforcement")
+  if not isinstance(enforced, bool) or not enforced:
+    return False
+  filter_config = setting.get("filterConfig")
+  if not isinstance(filter_config, dict) or not filter_config:
+    return False
+  return any(bool(v) for v in filter_config.values())
 
 
-def _run_gcloud_json(args: list[str], timeout: int = 30) -> tuple[bool, Any, str]:
-    """Execute a gcloud command returning JSON and parse the output."""
+def _is_permission_or_auth_error(err: str) -> bool:
+  """Returns True if an error message indicates auth, IAM, or disabled API."""
+  upper = err.upper()
+  return any(
+      token in upper
+      for token in (
+          "PERMISSION_DENIED",
+          "SERVICE_DISABLED",
+          "UNAUTHENTICATED",
+          "REAUTHENTICATION",
+          "AUTH LOGIN",
+          "403",
+          "401",
+      )
+  )
+
+
+def _is_reauth_error(err: str) -> bool:
+  """Returns True if gcloud failed due to expired credentials / reauth."""
+  upper = err.upper()
+  return any(token in upper for token in ("REAUTHENTICATION", "AUTH LOGIN"))
+
+
+def _is_mtls_endpoint_error(err: str) -> bool:
+  """Returns True if gcloud requires an .mtls.googleapis.com override."""
+  lower = err.lower()
+  return "not using mtls" in lower or "certificate-based access" in lower
+
+
+def _run_model_armor_gcloud(
+    args: list[str],
+    endpoint: str,
+    timeout: int = 15,
+) -> tuple[bool, Any, str]:
+  """Runs a GA gcloud model-armor command, retrying with mTLS when CBA is on."""
+  ok, data, err = _run_gcloud_json(
+      args,
+      timeout=timeout,
+      extra_env={"CLOUDSDK_API_ENDPOINT_OVERRIDES_MODELARMOR": endpoint},
+  )
+  if not ok and _is_mtls_endpoint_error(err) and ".mtls." not in endpoint:
+    mtls_endpoint = endpoint.replace(".googleapis.com", ".mtls.googleapis.com")
+    return _run_gcloud_json(
+        args,
+        timeout=timeout,
+        extra_env={"CLOUDSDK_API_ENDPOINT_OVERRIDES_MODELARMOR": mtls_endpoint},
+    )
+  return ok, data, err
+
+
+def _is_not_found_error(err: str) -> bool:
+  """Returns True if an error message indicates HTTP 404 / NOT_FOUND."""
+  upper = err.upper()
+  return "NOT_FOUND" in upper or "404" in upper
+
+
+def _is_gcloud_model_armor_unsupported(err: str) -> bool:
+  """Returns True if local gcloud lacks the model-armor command group."""
+  lower = err.lower()
+  return any(
+      token in lower
+      for token in (
+          "invalid choice: 'model-armor'",
+          "unrecognized arguments",
+          "no such file",
+      )
+  )
+
+
+def _optional_exception_types(
+    base: tuple[type[BaseException], ...],
+    extra: tuple[tuple[str, str], ...],
+) -> tuple[type[BaseException], ...]:
+  """Builds an exception tuple including optional third-party exception classes."""
+  exc_types: list[type[BaseException]] = list(base)
+  for module_name, attr_name in extra:
     try:
-        proc = subprocess.run(
-            ["gcloud"] + args + ["--format=json", "--quiet"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return True, json.loads(proc.stdout), ""
-        return False, None, proc.stderr.strip() or f"Exit code {proc.returncode}"
-    except Exception as e:
-        return False, None, str(e)
+      mod = importlib.import_module(module_name)
+    except ImportError:
+      continue
+    candidate = vars(mod).get(attr_name)
+    if isinstance(candidate, type) and issubclass(candidate, BaseException):
+      exc_types.append(candidate)
+  return tuple(exc_types)
+
+
+def build_console_url(
+    asset_type: str, resource_name: str, project_id: str
+) -> str:
+  """Deterministically generate a clickable Google Cloud Console URL for a resource."""
+  short_name = resource_name.split("/")[-1]
+  if "storage.googleapis.com/Bucket" in asset_type:
+    return f"https://console.cloud.google.com/storage/browser/{short_name}?project={project_id}"
+  if "run.googleapis.com/Service" in asset_type:
+    m = _CLOUD_RUN_SERVICE_RE.search(resource_name)
+    if m:
+      return f"https://console.cloud.google.com/run/detail/{m.group(1)}/{m.group(2)}/metrics?project={project_id}"
+    return f"https://console.cloud.google.com/run?project={project_id}"
+  if "sqladmin.googleapis.com/Instance" in asset_type:
+    return f"https://console.cloud.google.com/sql/instances/{short_name}/overview?project={project_id}"
+  if "bigquery.googleapis.com/Dataset" in asset_type:
+    return f"https://console.cloud.google.com/bigquery?project={project_id}&d={short_name}&p={project_id}&page=dataset"
+  if "compute.googleapis.com/BackendService" in asset_type:
+    return f"https://console.cloud.google.com/net-services/loadbalancing/backends/details/http/{short_name}?project={project_id}"
+  if "compute.googleapis.com/SecurityPolicy" in asset_type:
+    return f"https://console.cloud.google.com/net-security/securitypolicies/details/{short_name}?project={project_id}"
+  if "iam.googleapis.com/ServiceAccount" in asset_type:
+    return f"https://console.cloud.google.com/iam-admin/serviceaccounts?project={project_id}"
+  if "aiplatform.googleapis.com" in asset_type:
+    return f"https://console.cloud.google.com/vertex-ai/endpoints?project={project_id}"
+  if "cloudresourcemanager.googleapis.com/Project" in asset_type:
+    return (
+        f"https://console.cloud.google.com/iam-admin/iam?project={project_id}"
+    )
+  return f"https://console.cloud.google.com/home/dashboard?project={project_id}"
+
+
+def _run_gcloud_json(
+    args: list[str],
+    timeout: int = 30,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[bool, Any, str]:
+  """Execute a gcloud command returning JSON and parse the output.
+
+  Args:
+    args: Subcommand and flags to pass after `gcloud`.
+    timeout: Maximum seconds to wait for `gcloud` to finish.
+    extra_env: Optional environment variable overrides merged with `os.environ`.
+      When `None`, inherits the current environment unchanged.
+
+  Returns:
+    A 3-tuple `(ok, parsed_json, error_message)`.
+  """
+  env = {**os.environ, **extra_env} if extra_env is not None else None
+  try:
+    proc = subprocess.run(
+        ["gcloud"] + args + ["--format=json", "--quiet"],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env=env,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+      return True, json.loads(proc.stdout), ""
+    return False, None, proc.stderr.strip() or f"Exit code {proc.returncode}"
+  except (OSError, subprocess.SubprocessError, ValueError) as e:
+    return False, None, str(e)
 
 
 class GCPProjectScanner:
-    """Fetches GCP assets, evaluates deterministic SAIF rules, and compresses payload."""
+  """Fetches GCP assets, evaluates deterministic SAIF rules, and compresses payload."""
 
-    def __init__(
-        self,
-        project_id: str,
-        mock_assets_path: str | None = None,
-        mock_iam_path: str | None = None,
-        mock_model_armor_path: str | None = None,
-    ):
-        self.project_id = project_id
-        self.mock_assets_path = mock_assets_path
-        self.mock_iam_path = mock_iam_path
-        self.mock_model_armor_path = mock_model_armor_path
+  def __init__(
+      self,
+      project_id: str,
+      mock_assets_path: str | None = None,
+      mock_iam_path: str | None = None,
+      mock_model_armor_path: str | None = None,
+  ):
+    """Initializes the GCP project security scanner.
 
-        self.findings: list[SAIFFinding] = []
-        self.coverage: dict[str, str] = {
-            "Cloud Asset Inventory (Resources)": "⏳ Pending",
-            "Cloud Asset Inventory (IAM Policies)": "⏳ Pending",
-            "Model Armor Guardrails API": "⏳ Pending",
-        }
-        self.raw_resources: list[dict[str, Any]] = []
-        self.raw_iam_policies: list[dict[str, Any]] = []
-        self.model_armor_data: dict[str, Any] = {"templates": [], "floor_settings": []}
-        self.compressed_resources: list[dict[str, Any]] = []
+    Args:
+      project_id: Target GCP project ID to audit.
+      mock_assets_path: Optional path to a local JSON file of Cloud Asset
+        resources. When `None`, queries live GCP via SDK or `gcloud`.
+      mock_iam_path: Optional path to a local JSON file of IAM policy search
+        results. When `None`, queries live GCP via SDK or `gcloud`.
+      mock_model_armor_path: Optional path to a local JSON file of Model Armor
+        templates and floor settings. When `None`, queries the live Model Armor
+        API (or treats Model Armor as empty when asset mocks are active).
+    """
+    self.project_id = project_id
+    self.mock_assets_path = mock_assets_path
+    self.mock_iam_path = mock_iam_path
+    self.mock_model_armor_path = mock_model_armor_path
 
-    def _add_visibility_gap(self, api_name: str, error_detail: str, enable_cmd: str, role_hint: str) -> None:
-        self.findings.append(
-            SAIFFinding(
-                rule_id="GCP_AUDIT_VISIBILITY_GAP",
-                severity="HIGH",
-                saif_pillar="Pillar 2: Detection & Monitoring",
-                owasp_category="LLM09: Overreliance / Visibility Gap",
-                category="Audit Visibility",
-                title=f"{api_name} Unavailable — Audit Coverage Incomplete",
-                description=f"Could not query {api_name} in project '{self.project_id}'. Error: {error_detail[:300]}",
-                remediation=f"Enable API and grant viewer permissions:\n```bash\n{enable_cmd}\ngcloud projects add-iam-policy-binding {self.project_id} --member='user:YOUR_EMAIL' --role='{role_hint}'\n```",
-                location=f"projects/{self.project_id}",
-                url=f"https://console.cloud.google.com/apis/dashboard?project={self.project_id}",
-            )
+    self.findings: list[SAIFFinding] = []
+    self.coverage: dict[str, str] = {
+        "Cloud Asset Inventory (Resources)": "⏳ Pending",
+        "Cloud Asset Inventory (IAM Policies)": "⏳ Pending",
+        "Model Armor Guardrails API": "⏳ Pending",
+    }
+    self.raw_resources: list[dict[str, Any]] = []
+    self.raw_iam_policies: list[dict[str, Any]] = []
+    self.model_armor_data: dict[str, Any] = {
+        "templates": [],
+        "floor_settings": [],
+    }
+    self.model_armor_visibility_gap: bool = False
+    self.compressed_resources: list[dict[str, Any]] = []
+
+  def _add_visibility_gap(
+      self, api_name: str, error_detail: str, enable_cmd: str, role_hint: str
+  ) -> None:
+    self.findings.append(
+        SAIFFinding(
+            rule_id="GCP_AUDIT_VISIBILITY_GAP",
+            severity="HIGH",
+            saif_pillar="Pillar 2: Detection & Monitoring",
+            owasp_category="LLM09: Overreliance / Visibility Gap",
+            category="Audit Visibility",
+            title=f"{api_name} Unavailable — Audit Coverage Incomplete",
+            description=(
+                f"Could not query {api_name} in project '{self.project_id}'."
+                f" Error: {error_detail[:300]}"
+            ),
+            remediation=(
+                "Enable API and grant viewer"
+                f" permissions:\n```bash\n{enable_cmd}\ngcloud projects"
+                f" add-iam-policy-binding {self.project_id}"
+                f" --member='user:YOUR_EMAIL' --role='{role_hint}'\n```"
+            ),
+            location=f"projects/{self.project_id}",
+            url=f"https://console.cloud.google.com/apis/dashboard?project={self.project_id}",
+        )
+    )
+
+  def fetch_resources(self) -> None:
+    """Fetch resources via mock file, Python SDK, gcloud asset CLI, or per-service fallback."""
+    if self.mock_assets_path and pathlib.Path(self.mock_assets_path).is_file():
+      self.raw_resources = json.loads(
+          pathlib.Path(self.mock_assets_path).read_text(encoding="utf-8")
+      )
+      self.coverage["Cloud Asset Inventory (Resources)"] = (
+          "✅ Scanned (Mock Fixture)"
+      )
+      return
+
+    # 1. Try Python SDK if available and not forced offline
+    if not os.environ.get("SAIFGUARD_FORCE_GCLOUD"):
+      sdk_errors = _optional_exception_types(
+          (ImportError, OSError, RuntimeError, ValueError),
+          _OPTIONAL_GCP_SDK_ERRORS,
+      )
+      try:
+        asset_v1 = importlib.import_module("google.cloud.asset_v1")
+        field_mask_pb2 = importlib.import_module(
+            "google.protobuf.field_mask_pb2"
         )
 
-    def fetch_resources(self) -> None:
-        """Fetch resources via mock file, Python SDK, gcloud asset CLI, or per-service fallback."""
-        if self.mock_assets_path and Path(self.mock_assets_path).is_file():
-            self.raw_resources = json.loads(Path(self.mock_assets_path).read_text(encoding="utf-8"))
-            self.coverage["Cloud Asset Inventory (Resources)"] = "✅ Scanned (Mock Fixture)"
-            return
+        client = asset_v1.AssetServiceClient()
+        read_mask = field_mask_pb2.FieldMask(paths=["*"])
+        results = client.search_all_resources(
+            request=asset_v1.SearchAllResourcesRequest(
+                scope=f"projects/{self.project_id}",
+                asset_types=list(AI_SECURITY_ASSET_TYPES),
+                read_mask=read_mask,
+            )
+        )
+        self.raw_resources = [
+            type(r).to_dict(
+                r,
+                use_integers_for_enums=False,
+                preserving_proto_field_name=False,
+            )
+            for r in results
+        ]
+        self.coverage["Cloud Asset Inventory (Resources)"] = (
+            f"✅ Scanned (Python SDK: {len(self.raw_resources)} assets)"
+        )
+        return
+      except sdk_errors:
+        # Optional google-cloud-asset SDK or ADC errors fall through to gcloud.
+        pass
 
-        # 1. Try Python SDK if available and not forced offline
-        if not os.environ.get("SAIFGUARD_FORCE_GCLOUD"):
-            try:
-                from google.cloud import asset_v1
-                from google.protobuf import field_mask_pb2
-                from google.protobuf.json_format import MessageToJson
-
-                client = asset_v1.AssetServiceClient()
-                read_mask = field_mask_pb2.FieldMask(paths=["*"])
-                results = client.search_all_resources(
-                    request=asset_v1.SearchAllResourcesRequest(
-                        scope=f"projects/{self.project_id}",
-                        asset_types=AI_SECURITY_ASSET_TYPES,
-                        read_mask=read_mask,
-                    )
-                )
-                self.raw_resources = [json.loads(MessageToJson(r._pb)) for r in results]
-                self.coverage["Cloud Asset Inventory (Resources)"] = f"✅ Scanned (Python SDK: {len(self.raw_resources)} assets)"
-                return
-            except Exception as sdk_err:
-                sdk_err_str = str(sdk_err)
-                if "SERVICE_DISABLED" in sdk_err_str or "PERMISSION_DENIED" in sdk_err_str or "403" in sdk_err_str:
-                    # Proceed to gcloud fallback before giving up
-                    pass
-
-        # 2. Try gcloud asset search-all-resources with security-relevant asset types and full read-mask
-        target_asset_types = ",".join([
-            "storage.googleapis.com/Bucket",
-            "compute.googleapis.com/BackendService",
-            "compute.googleapis.com/ForwardingRule",
-            "compute.googleapis.com/SecurityPolicy",
-            "aiplatform.googleapis.com/Endpoint",
-            "aiplatform.googleapis.com/Model",
-            "aiplatform.googleapis.com/ReasoningEngine",
-            "bigquery.googleapis.com/Dataset",
-            "sqladmin.googleapis.com/Instance",
-            "run.googleapis.com/Service",
-            "iam.googleapis.com/ServiceAccountKey",
-        ])
-        ok, data, err = _run_gcloud_json([
+    # 2. Try gcloud asset search-all-resources with security asset types.
+    target_asset_types = ",".join(AI_SECURITY_ASSET_TYPES)
+    ok, data, err = _run_gcloud_json(
+        [
             "asset",
             "search-all-resources",
             f"--scope=projects/{self.project_id}",
             f"--asset-types={target_asset_types}",
             "--read-mask=*",
-        ], timeout=60)
-        if ok and isinstance(data, list):
-            self.raw_resources = data
-            self.coverage["Cloud Asset Inventory (Resources)"] = f"✅ Scanned (gcloud CLI: {len(self.raw_resources)} assets)"
-            return
+        ],
+        timeout=60,
+    )
+    if ok and isinstance(data, list):
+      self.raw_resources = data
+      self.coverage["Cloud Asset Inventory (Resources)"] = (
+          f"✅ Scanned (gcloud CLI: {len(self.raw_resources)} assets)"
+      )
+      return
 
-        # 3. Graceful Degradation: Per-service gcloud commands fallback
-        fallback_resources = []
-        # Buckets
-        b_ok, buckets, _ = _run_gcloud_json(["storage", "buckets", "list", f"--project={self.project_id}"])
-        if b_ok and isinstance(buckets, list):
-            for b in buckets:
-                b_name = b.get("name", "")
-                fallback_resources.append({
-                    "name": f"//storage.googleapis.com/{b_name}",
-                    "assetType": "storage.googleapis.com/Bucket",
-                    "location": b.get("location", "global"),
-                    "versionedResources": [{"resource": b}],
-                })
-        # Cloud Run services
-        r_ok, run_svcs, _ = _run_gcloud_json(["run", "services", "list", f"--project={self.project_id}"])
-        if r_ok and isinstance(run_svcs, list):
-            for s in run_svcs:
-                s_name = s.get("metadata", {}).get("name", "service")
-                fallback_resources.append({
-                    "name": f"//run.googleapis.com/projects/{self.project_id}/services/{s_name}",
-                    "assetType": "run.googleapis.com/Service",
-                    "versionedResources": [{"resource": s}],
-                })
-        # Service Accounts
-        sa_ok, sas, _ = _run_gcloud_json(["iam", "service-accounts", "list", f"--project={self.project_id}"])
-        if sa_ok and isinstance(sas, list):
-            for sa in sas:
-                email = sa.get("email", "")
-                fallback_resources.append({
-                    "name": f"//iam.googleapis.com/projects/{self.project_id}/serviceAccounts/{email}",
-                    "assetType": "iam.googleapis.com/ServiceAccount",
-                    "versionedResources": [{"resource": sa}],
-                })
+    # 3. Graceful Degradation: Per-service gcloud commands fallback
+    fallback_resources = []
+    # Buckets
+    b_ok, buckets, _ = _run_gcloud_json(
+        ["storage", "buckets", "list", f"--project={self.project_id}"]
+    )
+    if b_ok and isinstance(buckets, list):
+      for b in buckets:
+        b_name = b.get("name", "")
+        fallback_resources.append({
+            "name": f"//storage.googleapis.com/{b_name}",
+            "assetType": "storage.googleapis.com/Bucket",
+            "location": b.get("location", "global"),
+            "versionedResources": [{"resource": b}],
+        })
+    # Cloud Run services
+    r_ok, run_svcs, _ = _run_gcloud_json(
+        ["run", "services", "list", f"--project={self.project_id}"]
+    )
+    if r_ok and isinstance(run_svcs, list):
+      for s in run_svcs:
+        s_name = s.get("metadata", {}).get("name", "service")
+        fallback_resources.append({
+            "name": (
+                f"//run.googleapis.com/projects/{self.project_id}/services/{s_name}"
+            ),
+            "assetType": "run.googleapis.com/Service",
+            "versionedResources": [{"resource": s}],
+        })
+    # Service Accounts
+    sa_ok, sas, _ = _run_gcloud_json(
+        ["iam", "service-accounts", "list", f"--project={self.project_id}"]
+    )
+    if sa_ok and isinstance(sas, list):
+      for sa in sas:
+        email = sa.get("email", "")
+        fallback_resources.append({
+            "name": (
+                f"//iam.googleapis.com/projects/{self.project_id}/serviceAccounts/{email}"
+            ),
+            "assetType": "iam.googleapis.com/ServiceAccount",
+            "versionedResources": [{"resource": sa}],
+        })
 
-        if fallback_resources:
-            self.raw_resources = fallback_resources
-            self.coverage["Cloud Asset Inventory (Resources)"] = f"⚠️ Degraded (gcloud service fallback: {len(fallback_resources)} assets)"
-            self._add_visibility_gap(
-                "Cloud Asset Inventory API",
-                err or "Asset Inventory disabled or unauthorized; used partial gcloud service fallback.",
-                f"gcloud services enable cloudasset.googleapis.com --project={self.project_id}",
-                "roles/cloudasset.viewer",
+    if fallback_resources:
+      self.raw_resources = fallback_resources
+      self.coverage["Cloud Asset Inventory (Resources)"] = (
+          f"⚠️ Degraded (gcloud service fallback: {len(fallback_resources)}"
+          " assets)"
+      )
+      self._add_visibility_gap(
+          "Cloud Asset Inventory API",
+          err
+          or "Asset Inventory disabled or unauthorized; used partial gcloud service fallback.",
+          "gcloud services enable cloudasset.googleapis.com"
+          f" --project={self.project_id}",
+          "roles/cloudasset.viewer",
+      )
+    else:
+      self.coverage["Cloud Asset Inventory (Resources)"] = (
+          "❌ Not scanned (Permission Denied / Disabled)"
+      )
+      self._add_visibility_gap(
+          "Cloud Asset Inventory API",
+          err or "Could not query Cloud Asset Inventory or fallback commands.",
+          "gcloud services enable cloudasset.googleapis.com"
+          f" --project={self.project_id}",
+          "roles/cloudasset.viewer",
+      )
+
+  def fetch_iam_policies(self) -> None:
+    """Fetch IAM policies via mock file, Python SDK, gcloud asset CLI, or get-iam-policy fallback."""
+    if self.mock_iam_path and pathlib.Path(self.mock_iam_path).is_file():
+      self.raw_iam_policies = json.loads(
+          pathlib.Path(self.mock_iam_path).read_text(encoding="utf-8")
+      )
+      self.coverage["Cloud Asset Inventory (IAM Policies)"] = (
+          "✅ Scanned (Mock Fixture)"
+      )
+      return
+
+    # 1. Try Python SDK
+    if not os.environ.get("SAIFGUARD_FORCE_GCLOUD"):
+      sdk_errors = _optional_exception_types(
+          (ImportError, OSError, RuntimeError, ValueError),
+          _OPTIONAL_GCP_SDK_ERRORS,
+      )
+      try:
+        asset_v1 = importlib.import_module("google.cloud.asset_v1")
+
+        client = asset_v1.AssetServiceClient()
+        results = client.search_all_iam_policies(
+            request=asset_v1.SearchAllIamPoliciesRequest(
+                scope=f"projects/{self.project_id}"
             )
-        else:
-            self.coverage["Cloud Asset Inventory (Resources)"] = "❌ Not scanned (Permission Denied / Disabled)"
-            self._add_visibility_gap(
-                "Cloud Asset Inventory API",
-                err or "Could not query Cloud Asset Inventory or fallback commands.",
-                f"gcloud services enable cloudasset.googleapis.com --project={self.project_id}",
-                "roles/cloudasset.viewer",
-            )
-
-    def fetch_iam_policies(self) -> None:
-        """Fetch IAM policies via mock file, Python SDK, gcloud asset CLI, or get-iam-policy fallback."""
-        if self.mock_iam_path and Path(self.mock_iam_path).is_file():
-            self.raw_iam_policies = json.loads(Path(self.mock_iam_path).read_text(encoding="utf-8"))
-            self.coverage["Cloud Asset Inventory (IAM Policies)"] = "✅ Scanned (Mock Fixture)"
-            return
-
-        # 1. Try Python SDK
-        if not os.environ.get("SAIFGUARD_FORCE_GCLOUD"):
-            try:
-                from google.cloud import asset_v1
-                from google.protobuf.json_format import MessageToJson
-
-                client = asset_v1.AssetServiceClient()
-                results = client.search_all_iam_policies(
-                    request=asset_v1.SearchAllIamPoliciesRequest(scope=f"projects/{self.project_id}")
-                )
-                self.raw_iam_policies = [json.loads(MessageToJson(r._pb)) for r in results]
-                self.coverage["Cloud Asset Inventory (IAM Policies)"] = f"✅ Scanned (Python SDK: {len(self.raw_iam_policies)} policies)"
-                return
-            except Exception:
-                pass
-
-        # 2. Try gcloud asset search-all-iam-policies
-        ok, data, err = _run_gcloud_json(["asset", "search-all-iam-policies", f"--scope=projects/{self.project_id}"])
-        if ok and isinstance(data, list):
-            self.raw_iam_policies = data
-            self.coverage["Cloud Asset Inventory (IAM Policies)"] = f"✅ Scanned (gcloud CLI: {len(self.raw_iam_policies)} policies)"
-            return
-
-        # 3. Fallback: gcloud projects get-iam-policy
-        p_ok, p_data, p_err = _run_gcloud_json(["projects", "get-iam-policy", self.project_id])
-        if p_ok and isinstance(p_data, dict):
-            self.raw_iam_policies = [
-                {
-                    "resource": f"//cloudresourcemanager.googleapis.com/projects/{self.project_id}",
-                    "policy": p_data,
-                }
-            ]
-            self.coverage["Cloud Asset Inventory (IAM Policies)"] = "⚠️ Degraded (Project IAM policy only)"
-            return
-
-        self.coverage["Cloud Asset Inventory (IAM Policies)"] = "❌ Not scanned (Permission Denied)"
-        self._add_visibility_gap(
-            "IAM Policy Search",
-            err or p_err or "Permission denied reading IAM policies.",
-            f"gcloud services enable cloudasset.googleapis.com --project={self.project_id}",
-            "roles/iam.securityReviewer",
         )
-
-    def fetch_model_armor(self) -> None:
-        """Query Model Armor floor settings and templates via REST API or mock file."""
-        if self.mock_model_armor_path and Path(self.mock_model_armor_path).is_file():
-            self.model_armor_data = json.loads(Path(self.mock_model_armor_path).read_text(encoding="utf-8"))
-            self.coverage["Model Armor Guardrails API"] = "✅ Scanned (Mock Fixture)"
-            return
-        if self.mock_assets_path:
-            self.model_armor_data = {"templates": [], "floor_settings": []}
-            self.coverage["Model Armor Guardrails API"] = "⚠️ Not Enabled / No Vertex Guardrails Configured (Mock)"
-            return
-
-        token = ""
-        try:
-            proc = subprocess.run(
-                ["gcloud", "auth", "print-access-token", "--quiet"],
-                capture_output=True,
-                text=True,
-                timeout=10,
+        self.raw_iam_policies = [
+            type(r).to_dict(
+                r,
+                use_integers_for_enums=False,
+                preserving_proto_field_name=False,
             )
-            if proc.returncode == 0:
-                token = proc.stdout.strip()
-        except Exception:
+            for r in results
+        ]
+        self.coverage["Cloud Asset Inventory (IAM Policies)"] = (
+            f"✅ Scanned (Python SDK: {len(self.raw_iam_policies)} policies)"
+        )
+        return
+      except sdk_errors:
+        # Optional google-cloud-asset SDK or ADC errors fall through to gcloud.
+        pass
+
+    # 2. Try gcloud asset search-all-iam-policies
+    ok, data, err = _run_gcloud_json([
+        "asset",
+        "search-all-iam-policies",
+        f"--scope=projects/{self.project_id}",
+    ])
+    if ok and isinstance(data, list):
+      self.raw_iam_policies = data
+      self.coverage["Cloud Asset Inventory (IAM Policies)"] = (
+          f"✅ Scanned (gcloud CLI: {len(self.raw_iam_policies)} policies)"
+      )
+      return
+
+    # 3. Fallback: gcloud projects get-iam-policy
+    p_ok, p_data, p_err = _run_gcloud_json(
+        ["projects", "get-iam-policy", self.project_id]
+    )
+    if p_ok and isinstance(p_data, dict):
+      self.raw_iam_policies = [{
+          "resource": (
+              f"//cloudresourcemanager.googleapis.com/projects/{self.project_id}"
+          ),
+          "policy": p_data,
+      }]
+      self.coverage["Cloud Asset Inventory (IAM Policies)"] = (
+          "⚠️ Degraded (Project IAM policy only)"
+      )
+      self._add_visibility_gap(
+          "IAM Policy Search (Resource-Level Coverage)",
+          err
+          or (
+              "Cloud Asset Inventory IAM search unavailable; fell back to"
+              " project-level IAM policy only (bucket and Cloud Run"
+              " resource-level policies not scanned)."
+          ),
+          "gcloud services enable cloudasset.googleapis.com"
+          f" --project={self.project_id}",
+          "roles/cloudasset.viewer",
+      )
+      return
+
+    self.coverage["Cloud Asset Inventory (IAM Policies)"] = (
+        "❌ Not scanned (Permission Denied)"
+    )
+    self._add_visibility_gap(
+        "IAM Policy Search",
+        err or p_err or "Permission denied reading IAM policies.",
+        "gcloud services enable cloudasset.googleapis.com"
+        f" --project={self.project_id}",
+        "roles/iam.securityReviewer",
+    )
+
+  def _discover_model_armor_regions(self) -> list[str]:
+    """Returns Model Armor template regions to probe for this project."""
+    regions = list(_DEFAULT_MODEL_ARMOR_REGIONS)
+    for asset in self.raw_resources:
+      loc = str(asset.get("location", "")).lower()
+      if loc in _MODEL_ARMOR_SUPPORTED_REGIONS and loc not in regions:
+        regions.append(loc)
+      if len(regions) >= 6:
+        break
+    return regions
+
+  def _fetch_model_armor_via_rest(
+      self, regions: list[str]
+  ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, str]:
+    """Fallback REST query using global floorSetting and regional REP endpoints."""
+    token = ""
+    try:
+      proc = subprocess.run(
+          ["gcloud", "auth", "print-access-token", "--quiet"],
+          capture_output=True,
+          text=True,
+          timeout=10,
+          check=False,
+      )
+      if proc.returncode == 0:
+        token = proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+      pass
+
+    if not token:
+      return [], [], False, "Could not obtain a gcloud access token."
+
+    ssl_ctx = None
+    try:
+      ssl_ctx = ssl.create_default_context()
+      if pathlib.Path("/etc/ssl/cert.pem").is_file():
+        ssl_ctx.load_verify_locations(cafile="/etc/ssl/cert.pem")
+    except (OSError, ssl.SSLError):
+      ssl_ctx = None
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    templates: list[dict[str, Any]] = []
+    floor_settings: list[dict[str, Any]] = []
+    any_200 = False
+    last_permission_err = ""
+
+    # Floor settings live on the global endpoint (singular floorSetting).
+    f_url = (
+        f"https://modelarmor.googleapis.com/v1/projects/{self.project_id}"
+        "/locations/global/floorSetting"
+    )
+    try:
+      req = urllib.request.Request(f_url, headers=headers)
+      try:
+        resp_cm = (
+            urllib.request.urlopen(req, timeout=5, context=ssl_ctx)
+            if ssl_ctx
+            else urllib.request.urlopen(req, timeout=5)
+        )
+      except TypeError:
+        resp_cm = urllib.request.urlopen(req, timeout=5)
+      with resp_cm as resp:
+        if resp.status == 200:
+          any_200 = True
+          data = json.loads(resp.read().decode("utf-8"))
+          if _is_active_floor_setting(data):
+            floor_settings.append(data)
+    except urllib.error.HTTPError as he:
+      if he.code == 404:
+        any_200 = True
+      elif he.code in (401, 403):
+        body = ""
+        try:
+          body = he.read().decode("utf-8", errors="replace")[:200]
+        except OSError:
+          pass
+        last_permission_err = f"HTTP {he.code}: {body or he.reason}"
+    except (
+        urllib.error.URLError,
+        OSError,
+        json.JSONDecodeError,
+        TimeoutError,
+    ):
+      pass
+
+    # Templates require regional REP endpoints.
+    for loc in regions:
+      t_url = (
+          f"https://modelarmor.{loc}.rep.googleapis.com/v1/"
+          f"projects/{self.project_id}/locations/{loc}/templates"
+      )
+      try:
+        req = urllib.request.Request(t_url, headers=headers)
+        try:
+          resp_cm = (
+              urllib.request.urlopen(req, timeout=5, context=ssl_ctx)
+              if ssl_ctx
+              else urllib.request.urlopen(req, timeout=5)
+          )
+        except TypeError:
+          resp_cm = urllib.request.urlopen(req, timeout=5)
+        with resp_cm as resp:
+          if resp.status == 200:
+            any_200 = True
+            data = json.loads(resp.read().decode("utf-8"))
+            templates.extend(data.get("templates", []))
+      except urllib.error.HTTPError as he:
+        if he.code == 404:
+          any_200 = True
+        elif he.code in (401, 403):
+          body = ""
+          try:
+            body = he.read().decode("utf-8", errors="replace")[:200]
+          except OSError:
             pass
+          last_permission_err = f"HTTP {he.code}: {body or he.reason}"
+      except (
+          urllib.error.URLError,
+          OSError,
+          json.JSONDecodeError,
+          TimeoutError,
+      ):
+        pass
 
-        if not token:
-            self.coverage["Model Armor Guardrails API"] = "⚠️ Skipped (No gcloud auth token)"
-            return
+    return templates, floor_settings, any_200, last_permission_err
 
-        import ssl
+  def fetch_model_armor(self) -> None:
+    """Query Model Armor floor settings and templates via GA gcloud or REST."""
+    if (
+        self.mock_model_armor_path
+        and pathlib.Path(self.mock_model_armor_path).is_file()
+    ):
+      self.model_armor_data = json.loads(
+          pathlib.Path(self.mock_model_armor_path).read_text(encoding="utf-8")
+      )
+      self.coverage["Model Armor Guardrails API"] = "✅ Scanned (Mock Fixture)"
+      return
+    if self.mock_assets_path:
+      self.model_armor_data = {"templates": [], "floor_settings": []}
+      self.coverage["Model Armor Guardrails API"] = (
+          "⚠️ Not Enabled / No Vertex Guardrails Configured (Mock)"
+      )
+      return
 
-        ssl_ctx = None
-        try:
-            ssl_ctx = ssl.create_default_context()
-            if Path("/etc/ssl/cert.pem").is_file():
-                ssl_ctx.load_verify_locations(cafile="/etc/ssl/cert.pem")
-        except Exception:
-            ssl_ctx = None
+    regions = self._discover_model_armor_regions()
+    templates: list[dict[str, Any]] = []
+    floor_settings: list[dict[str, Any]] = []
+    any_ok = False
+    last_permission_err = ""
+    gcloud_unsupported = False
 
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-        locations = ["global", "us-central1", "europe-west1"]
-        templates = []
-        floor_settings = []
-        any_200 = False
+    # 1. Preferred: GA `gcloud model-armor` CLI (handles Cloudtop ECP/mTLS).
+    fs_ok, fs_data, fs_err = _run_model_armor_gcloud(
+        [
+            "model-armor",
+            "floorsettings",
+            "describe",
+            (
+                "--full-uri="
+                f"projects/{self.project_id}/locations/global/floorSetting"
+            ),
+        ],
+        endpoint="https://modelarmor.googleapis.com/",
+    )
+    if fs_ok and isinstance(fs_data, dict):
+      any_ok = True
+      if _is_active_floor_setting(fs_data):
+        floor_settings.append(fs_data)
+    elif fs_err:
+      if _is_gcloud_model_armor_unsupported(fs_err):
+        gcloud_unsupported = True
+      elif _is_not_found_error(fs_err):
+        any_ok = True
+      elif _is_permission_or_auth_error(fs_err):
+        last_permission_err = fs_err
 
-        for loc in locations:
-            t_url = f"https://modelarmor.googleapis.com/v1/projects/{self.project_id}/locations/{loc}/templates"
-            try:
-                req = urllib.request.Request(t_url, headers=headers)
-                try:
-                    resp_cm = urllib.request.urlopen(req, timeout=5, context=ssl_ctx) if ssl_ctx else urllib.request.urlopen(req, timeout=5)
-                except TypeError:
-                    resp_cm = urllib.request.urlopen(req, timeout=5)
-                with resp_cm as resp:
-                    if resp.status == 200:
-                        any_200 = True
-                        data = json.loads(resp.read().decode("utf-8"))
-                        templates.extend(data.get("templates", []))
-            except urllib.error.HTTPError as he:
-                if he.code == 404:
-                    any_200 = True  # API enabled, just no templates in region
-            except Exception:
-                pass
+    if not gcloud_unsupported and not _is_reauth_error(last_permission_err):
+      for loc in regions:
+        t_ok, t_data, t_err = _run_model_armor_gcloud(
+            [
+                "model-armor",
+                "templates",
+                "list",
+                f"--location={loc}",
+                f"--project={self.project_id}",
+            ],
+            endpoint=f"https://modelarmor.{loc}.rep.googleapis.com/",
+        )
+        if t_ok and isinstance(t_data, list):
+          any_ok = True
+          templates.extend(t_data)
+        elif t_err:
+          if _is_gcloud_model_armor_unsupported(t_err):
+            gcloud_unsupported = True
+            break
+          if _is_not_found_error(t_err):
+            any_ok = True
+          elif _is_permission_or_auth_error(t_err):
+            last_permission_err = t_err
+            if _is_reauth_error(t_err):
+              break
 
-            f_url = f"https://modelarmor.googleapis.com/v1/projects/{self.project_id}/locations/{loc}/floorSettings"
-            try:
-                req = urllib.request.Request(f_url, headers=headers)
-                try:
-                    resp_cm = urllib.request.urlopen(req, timeout=5, context=ssl_ctx) if ssl_ctx else urllib.request.urlopen(req, timeout=5)
-                except TypeError:
-                    resp_cm = urllib.request.urlopen(req, timeout=5)
-                with resp_cm as resp:
-                    if resp.status == 200:
-                        any_200 = True
-                        data = json.loads(resp.read().decode("utf-8"))
-                        floor_settings.append(data)
-            except Exception:
-                pass
+    # 2. Fallback: REST API when local gcloud lacks the model-armor group.
+    if gcloud_unsupported:
+      templates, floor_settings, any_ok, last_permission_err = (
+          self._fetch_model_armor_via_rest(regions)
+      )
 
-        self.model_armor_data = {"templates": templates, "floor_settings": floor_settings}
-        if any_200:
-            self.coverage["Model Armor Guardrails API"] = f"✅ Scanned ({len(templates)} templates, {len(floor_settings)} floor settings)"
-        else:
-            self.coverage["Model Armor Guardrails API"] = "⚠️ Not Enabled / No Vertex Guardrails Configured"
+    self.model_armor_data = {
+        "templates": templates,
+        "floor_settings": floor_settings,
+    }
+    if any_ok:
+      self.coverage["Model Armor Guardrails API"] = (
+          f"✅ Scanned ({len(templates)} templates,"
+          f" {len(floor_settings)} active floor settings)"
+      )
+    elif last_permission_err:
+      self.model_armor_visibility_gap = True
+      if _is_reauth_error(last_permission_err):
+        self.coverage["Model Armor Guardrails API"] = (
+            "❌ Not scanned (Reauthentication Required)"
+        )
+      else:
+        self.coverage["Model Armor Guardrails API"] = (
+            "❌ Not scanned (403 PERMISSION_DENIED / SERVICE_DISABLED)"
+        )
+      self._add_visibility_gap(
+          api_name="Model Armor Guardrails API",
+          error_detail=last_permission_err,
+          enable_cmd=(
+              "gcloud services enable modelarmor.googleapis.com"
+              f" --project={self.project_id}"
+          ),
+          role_hint="roles/modelarmor.viewer",
+      )
+    else:
+      self.coverage["Model Armor Guardrails API"] = (
+          "⚠️ Not Enabled / No Vertex Guardrails Configured"
+      )
 
-    def _extract_inner_resource(self, asset: dict[str, Any]) -> dict[str, Any]:
-        """Extract the underlying versioned resource dict from a Cloud Asset wrapper."""
-        v_list = asset.get("versionedResources", [])
-        if v_list and isinstance(v_list, list) and isinstance(v_list[0], dict):
-            return v_list[0].get("resource", {})
-        return asset
+  def _extract_inner_resource(self, asset: dict[str, Any]) -> dict[str, Any]:
+    """Extract the underlying resource dict from a Cloud Asset wrapper."""
+    v_list = asset.get("versionedResources", [])
+    if v_list and isinstance(v_list, list) and isinstance(v_list[0], dict):
+      return v_list[0].get("resource", {})
+    res_obj = asset.get("resource")
+    if isinstance(res_obj, dict) and isinstance(res_obj.get("data"), dict):
+      return res_obj["data"]
+    return asset
 
-    def compress_and_evaluate(self) -> None:
-        """Run deterministic SAIF rules and compress the resource payload by stripping noise."""
-        has_vertex_or_ai = False
+  def _build_public_iam_remediation(
+      self, res_target: str, principals: list[str], role: str
+  ) -> str:
+    """Builds resource-appropriate GA gcloud commands for removing public IAM."""
+    cmds = []
+    for principal in principals:
+      if res_target.startswith(
+          "//cloudresourcemanager.googleapis.com/projects/"
+      ) or res_target.startswith("projects/"):
+        cmds.append(
+            f"gcloud projects remove-iam-policy-binding {self.project_id}"
+            f" --member='{principal}' --role='{role}'"
+        )
+      elif res_target.startswith("//storage.googleapis.com/"):
+        bucket = res_target.removeprefix("//storage.googleapis.com/").strip("/")
+        cmds.append(
+            f"gcloud storage buckets remove-iam-policy-binding gs://{bucket}"
+            f" --member='{principal}' --role='{role}'"
+        )
+      elif res_target.startswith("//run.googleapis.com/"):
+        m = _CLOUD_RUN_SERVICE_RE.search(res_target)
+        if m:
+          cmds.append(
+              f"gcloud run services remove-iam-policy-binding {m.group(2)}"
+              f" --region={m.group(1)} --project={self.project_id}"
+              f" --member='{principal}' --role='{role}'"
+          )
+    if cmds:
+      return "Remove public IAM binding:\n```bash\n" + "\n".join(cmds) + "\n```"
+    joined = ", ".join(principals)
+    return (
+        f"Remove public principal(s) ({joined}) from role `{role}` on resource"
+        f" `{res_target}` in IAM or via the resource's GA `gcloud` IAM command."
+    )
 
-        for asset in self.raw_resources:
-            asset_type = asset.get("assetType", "")
-            res_name = asset.get("name", "")
-            location = asset.get("location", "global")
-            inner = self._extract_inner_resource(asset)
+  def compress_and_evaluate(self) -> None:
+    """Run deterministic SAIF rules and compress the resource payload by stripping noise."""
+    has_vertex_or_ai = False
 
-            # 1. Drop Noise Resources (Inactive Cloud Run Revisions & Default Regional Subnets/Routes)
-            if asset_type == "run.googleapis.com/Revision":
-                continue
-            if asset_type in ("compute.googleapis.com/Route", "compute.googleapis.com/Subnetwork"):
-                short = res_name.split("/")[-1]
-                if short.startswith("default-route-") or short == "default":
-                    continue
+    for asset in self.raw_resources:
+      asset_type = asset.get("assetType", "")
+      res_name = asset.get("name", "")
+      location = asset.get("location", "global")
+      inner = self._extract_inner_resource(asset)
 
-            console_url = build_console_url(asset_type, res_name, self.project_id)
-            alerts: list[str] = []
+      # 1. Drop noise resources (inactive revisions, default routes/subnets).
+      if asset_type == "run.googleapis.com/Revision":
+        continue
+      if asset_type in (
+          "compute.googleapis.com/Route",
+          "compute.googleapis.com/Subnetwork",
+      ):
+        short = res_name.split("/")[-1]
+        if short.startswith("default-route-") or short == "default":
+          continue
 
-            if "aiplatform.googleapis.com" in asset_type:
-                has_vertex_or_ai = True
+      console_url = build_console_url(asset_type, res_name, self.project_id)
+      alerts: list[str] = []
 
-            # Rule 1: GCP_CLOUD_ARMOR_MISSING on BackendServices
-            if asset_type == "compute.googleapis.com/BackendService":
-                load_balancing_scheme = inner.get("loadBalancingScheme", "EXTERNAL")
-                sec_policy = inner.get("securityPolicy", "")
-                if "EXTERNAL" in load_balancing_scheme and not sec_policy:
-                    alerts.append("GCP_CLOUD_ARMOR_MISSING")
-                    self.findings.append(
-                        SAIFFinding(
-                            rule_id="GCP_CLOUD_ARMOR_MISSING",
-                            severity="CRITICAL",
-                            saif_pillar="Pillar 1: Strong Foundations",
-                            owasp_category="LLM04: Model Denial of Service / WAF",
-                            category="Network & WAF",
-                            title="External Load Balancer Backend Missing Cloud Armor Security Policy",
-                            description=f"Backend service '{res_name}' is exposed externally ({load_balancing_scheme}) without an attached Cloud Armor WAF security policy.",
-                            remediation=f"Create and attach a Cloud Armor security policy:\n```bash\ngcloud compute security-policies create saifguard-waf-policy --project={self.project_id}\ngcloud compute backend-services update {res_name.split('/')[-1]} --security-policy=saifguard-waf-policy --global --project={self.project_id}\n```",
-                            location=res_name,
-                            url=console_url,
-                        )
-                    )
+      if "aiplatform.googleapis.com" in asset_type:
+        has_vertex_or_ai = True
 
-            # Rule 2: GCP_CMEK_MISSING on Buckets, Cloud SQL, BigQuery, Vertex AI
-            if asset_type == "storage.googleapis.com/Bucket":
-                enc = inner.get("encryption", {}) or {}
-                kms_key = enc.get("defaultKmsKeyName") or inner.get("kmsKeyName")
-                if not kms_key:
-                    alerts.append("GCP_CMEK_MISSING")
-                    is_ai_bucket = any(k in res_name.lower() for k in ("rag", "vertex", "model", "embed", "ai", "train", "prompt"))
-                    sev = "HIGH" if is_ai_bucket else "MEDIUM"
-                    self.findings.append(
-                        SAIFFinding(
-                            rule_id="GCP_CMEK_MISSING",
-                            severity=sev,
-                            saif_pillar="Pillar 1: Strong Foundations",
-                            owasp_category="LLM02: Sensitive Information Disclosure",
-                            category="Data Encryption",
-                            title="Cloud Storage Bucket Lacks Customer-Managed Encryption Key (CMEK)",
-                            description=f"Bucket '{res_name}' uses Google-managed default encryption instead of Cloud KMS CMEK.",
-                            remediation=f"Configure a Cloud KMS key on the bucket:\n```bash\ngcloud storage buckets update gs://{res_name.split('/')[-1]} --default-encryption-key=projects/{self.project_id}/locations/{location}/keyRings/saif-ring/cryptoKeys/saif-key\n```",
-                            location=res_name,
-                            url=console_url,
-                        )
-                    )
+      # Rule 1: GCP_CLOUD_ARMOR_MISSING on BackendServices
+      if asset_type == "compute.googleapis.com/BackendService":
+        load_balancing_scheme = inner.get("loadBalancingScheme", "EXTERNAL")
+        sec_policy = inner.get("securityPolicy", "")
+        if "EXTERNAL" in load_balancing_scheme and not sec_policy:
+          alerts.append("GCP_CLOUD_ARMOR_MISSING")
+          reg_match = _REGIONAL_BACKEND_RE.search(res_name)
+          scope_flag = (
+              f"--region={reg_match.group(1)}" if reg_match else "--global"
+          )
+          self.findings.append(
+              SAIFFinding(
+                  rule_id="GCP_CLOUD_ARMOR_MISSING",
+                  severity="CRITICAL",
+                  saif_pillar="Pillar 1: Strong Foundations",
+                  owasp_category="LLM04: Model Denial of Service / WAF",
+                  category="Network & WAF",
+                  title=(
+                      "External Load Balancer Backend Missing Cloud Armor"
+                      " Security Policy"
+                  ),
+                  description=(
+                      f"Backend service '{res_name}' is exposed externally"
+                      f" ({load_balancing_scheme}) without an attached Cloud"
+                      " Armor WAF security policy."
+                  ),
+                  remediation=(
+                      "Create and attach a Cloud Armor security"
+                      " policy:\n```bash\ngcloud compute security-policies"
+                      f" create saifguard-waf-policy {scope_flag}"
+                      f" --project={self.project_id}\ngcloud compute"
+                      f" backend-services update {res_name.split('/')[-1]}"
+                      f" --security-policy=saifguard-waf-policy {scope_flag}"
+                      f" --project={self.project_id}\n```"
+                  ),
+                  location=res_name,
+                  url=console_url,
+              )
+          )
 
-            elif asset_type == "sqladmin.googleapis.com/Instance":
-                disk_enc = inner.get("diskEncryptionConfiguration", {}) or {}
-                kms_key = disk_enc.get("kmsKeyName")
-                if not kms_key:
-                    alerts.append("GCP_CMEK_MISSING")
-                    self.findings.append(
-                        SAIFFinding(
-                            rule_id="GCP_CMEK_MISSING",
-                            severity="HIGH",
-                            saif_pillar="Pillar 1: Strong Foundations",
-                            owasp_category="LLM02: Sensitive Information Disclosure",
-                            category="Data Encryption",
-                            title="Cloud SQL Instance Lacks CMEK Encryption",
-                            description=f"Cloud SQL instance '{res_name}' does not configure a Customer-Managed Encryption Key (CMEK).",
-                            remediation=f"Recreate or restore the Cloud SQL instance with `--disk-encryption-key` pointing to a Cloud KMS key in project `{self.project_id}`.",
-                            location=res_name,
-                            url=console_url,
-                        )
-                    )
+      # Rule 2: GCP_CMEK_MISSING on Buckets, Cloud SQL, BigQuery, Vertex AI
+      if asset_type == "storage.googleapis.com/Bucket":
+        enc = inner.get("encryption", {}) or {}
+        kms_key = (
+            enc.get("defaultKmsKeyName")
+            or inner.get("kmsKeyName")
+            or inner.get("default_kms_key")
+        )
+        if not kms_key:
+          alerts.append("GCP_CMEK_MISSING")
+          bucket_name = res_name.rsplit("/", 1)[-1].lower()
+          is_ai_bucket = any(
+              k in bucket_name
+              for k in (
+                  "rag",
+                  "vertex",
+                  "model",
+                  "embed",
+                  "ai",
+                  "train",
+                  "prompt",
+                  "agent",
+              )
+          )
+          sev = "HIGH" if is_ai_bucket else "MEDIUM"
+          self.findings.append(
+              SAIFFinding(
+                  rule_id="GCP_CMEK_MISSING",
+                  severity=sev,
+                  saif_pillar="Pillar 1: Strong Foundations",
+                  owasp_category="LLM02: Sensitive Information Disclosure",
+                  category="Data Encryption",
+                  title=(
+                      "Cloud Storage Bucket Lacks Customer-Managed Encryption"
+                      " Key (CMEK)"
+                  ),
+                  description=(
+                      f"Bucket '{res_name}' uses Google-managed default"
+                      " encryption instead of Cloud KMS CMEK."
+                  ),
+                  remediation=(
+                      "Configure a Cloud KMS key on the"
+                      " bucket:\n```bash\ngcloud storage buckets update"
+                      f" gs://{res_name.split('/')[-1]}"
+                      f" --default-encryption-key=projects/{self.project_id}/locations/{location}/keyRings/saif-ring/cryptoKeys/saif-key\n```"
+                  ),
+                  location=res_name,
+                  url=console_url,
+              )
+          )
 
-            elif asset_type == "bigquery.googleapis.com/Dataset":
-                enc = inner.get("defaultEncryptionConfiguration", {}) or {}
-                kms_key = enc.get("kmsKeyName")
-                if not kms_key:
-                    alerts.append("GCP_CMEK_MISSING")
-                    self.findings.append(
-                        SAIFFinding(
-                            rule_id="GCP_CMEK_MISSING",
-                            severity="MEDIUM",
-                            saif_pillar="Pillar 1: Strong Foundations",
-                            owasp_category="LLM02: Sensitive Information Disclosure",
-                            category="Data Encryption",
-                            title="BigQuery Dataset Lacks Default CMEK Encryption",
-                            description=f"BigQuery dataset '{res_name}' does not configure a default KMS CMEK key.",
-                            remediation=f"Update dataset default KMS key:\n```bash\nbq update --default_kms_key=projects/{self.project_id}/locations/{location}/keyRings/saif-ring/cryptoKeys/saif-key {self.project_id}:{res_name.split('/')[-1]}\n```",
-                            location=res_name,
-                            url=console_url,
-                        )
-                    )
+      elif asset_type == "sqladmin.googleapis.com/Instance":
+        disk_enc = inner.get("diskEncryptionConfiguration", {}) or {}
+        kms_key = disk_enc.get("kmsKeyName")
+        if not kms_key:
+          alerts.append("GCP_CMEK_MISSING")
+          self.findings.append(
+              SAIFFinding(
+                  rule_id="GCP_CMEK_MISSING",
+                  severity="HIGH",
+                  saif_pillar="Pillar 1: Strong Foundations",
+                  owasp_category="LLM02: Sensitive Information Disclosure",
+                  category="Data Encryption",
+                  title="Cloud SQL Instance Lacks CMEK Encryption",
+                  description=(
+                      f"Cloud SQL instance '{res_name}' does not configure a"
+                      " Customer-Managed Encryption Key (CMEK)."
+                  ),
+                  remediation=(
+                      "Recreate or restore the Cloud SQL instance with"
+                      " `--disk-encryption-key` pointing to a Cloud KMS key in"
+                      f" project `{self.project_id}`."
+                  ),
+                  location=res_name,
+                  url=console_url,
+              )
+          )
 
-            # Rule 3: GCP_SA_USER_KEY_EXPOSED
-            if asset_type == "iam.googleapis.com/ServiceAccountKey":
-                key_type = inner.get("keyType", "USER_MANAGED")
-                if key_type == "USER_MANAGED":
-                    alerts.append("GCP_SA_USER_KEY_EXPOSED")
-                    self.findings.append(
-                        SAIFFinding(
-                            rule_id="GCP_SA_USER_KEY_EXPOSED",
-                            severity="HIGH",
-                            saif_pillar="Pillar 6: Contextual Governance",
-                            owasp_category="LLM06: Excessive Agency / Credential Risk",
-                            category="Identity & Access",
-                            title="User-Managed Service Account Key Detected",
-                            description=f"Service account key '{res_name}' is user-managed and does not auto-rotate, creating a high credential exfiltration risk.",
-                            remediation=f"Delete the static key and migrate to Workload Identity Federation or attached service accounts:\n```bash\ngcloud iam service-accounts keys delete {res_name.split('/')[-1]} --iam-account=SERVICE_ACCOUNT_EMAIL --project={self.project_id}\n```",
-                            location=res_name,
-                            url=console_url,
-                        )
-                    )
+      elif asset_type == "bigquery.googleapis.com/Dataset":
+        enc = inner.get("defaultEncryptionConfiguration", {}) or {}
+        kms_key = enc.get("kmsKeyName")
+        if not kms_key:
+          alerts.append("GCP_CMEK_MISSING")
+          self.findings.append(
+              SAIFFinding(
+                  rule_id="GCP_CMEK_MISSING",
+                  severity="MEDIUM",
+                  saif_pillar="Pillar 1: Strong Foundations",
+                  owasp_category="LLM02: Sensitive Information Disclosure",
+                  category="Data Encryption",
+                  title="BigQuery Dataset Lacks Default CMEK Encryption",
+                  description=(
+                      f"BigQuery dataset '{res_name}' does not configure a"
+                      " default KMS CMEK key."
+                  ),
+                  remediation=(
+                      "Update dataset default KMS key:\n```bash\nbq update"
+                      f" --default_kms_key=projects/{self.project_id}/locations/{location}/keyRings/saif-ring/cryptoKeys/saif-key"
+                      f" {self.project_id}:{res_name.split('/')[-1]}\n```"
+                  ),
+                  location=res_name,
+                  url=console_url,
+              )
+          )
 
-            # Rule 4: GCP_VERTEX_PUBLIC_ENDPOINT
-            if asset_type in ("aiplatform.googleapis.com/Endpoint", "aiplatform.googleapis.com/ReasoningEngine"):
-                network = inner.get("network", "")
-                psc_config = inner.get("privateServiceConnectConfig", {})
-                if not network and not psc_config:
-                    alerts.append("GCP_VERTEX_PUBLIC_ENDPOINT")
-                    self.findings.append(
-                        SAIFFinding(
-                            rule_id="GCP_VERTEX_PUBLIC_ENDPOINT",
-                            severity="HIGH",
-                            saif_pillar="Pillar 1: Strong Foundations",
-                            owasp_category="LLM01: Prompt Injection / Network Exposure",
-                            category="AI Endpoint Security",
-                            title="Vertex AI Endpoint Exposed Without Private Service Connect or VPC Peering",
-                            description=f"Vertex AI resource '{res_name}' is accessible over public endpoints without private VPC peering or Private Service Connect.",
-                            remediation=f"Deploy the Vertex AI Endpoint with `--network` or Private Service Connect (`--enable-private-service-connect`) and place `aiplatform.googleapis.com` inside a VPC Service Controls perimeter.",
-                            location=res_name,
-                            url=console_url,
-                        )
-                    )
+      # Rule 3: GCP_SA_USER_KEY_EXPOSED
+      if asset_type == "iam.googleapis.com/ServiceAccountKey":
+        key_type = inner.get("keyType", "USER_MANAGED")
+        if key_type == "USER_MANAGED":
+          alerts.append("GCP_SA_USER_KEY_EXPOSED")
+          self.findings.append(
+              SAIFFinding(
+                  rule_id="GCP_SA_USER_KEY_EXPOSED",
+                  severity="HIGH",
+                  saif_pillar="Pillar 6: Contextual Governance",
+                  owasp_category="LLM06: Excessive Agency / Credential Risk",
+                  category="Identity & Access",
+                  title="User-Managed Service Account Key Detected",
+                  description=(
+                      f"Service account key '{res_name}' is user-managed and"
+                      " does not auto-rotate, creating a high credential"
+                      " exfiltration risk."
+                  ),
+                  remediation=(
+                      "Delete the static key and migrate to Workload Identity"
+                      " Federation or attached service"
+                      " accounts:\n```bash\ngcloud iam service-accounts keys"
+                      f" delete {res_name.split('/')[-1]}"
+                      " --iam-account=SERVICE_ACCOUNT_EMAIL"
+                      f" --project={self.project_id}\n```"
+                  ),
+                  location=res_name,
+                  url=console_url,
+              )
+          )
 
-            # Build compressed resource entry
-            pruned_inner = {k: v for k, v in inner.items() if k not in STRIP_METADATA_KEYS}
-            self.compressed_resources.append(
-                {
-                    "resource": res_name,
-                    "type": asset_type.split("/")[-1],
-                    "location": location,
-                    "console_url": console_url,
-                    "deterministic_alerts": alerts,
-                    "properties": pruned_inner,
-                }
-            )
+      # Rule 4: GCP_VERTEX_PUBLIC_ENDPOINT
+      if asset_type in (
+          "aiplatform.googleapis.com/Endpoint",
+          "aiplatform.googleapis.com/ReasoningEngine",
+      ):
+        network = inner.get("network", "")
+        psc_config = inner.get("privateServiceConnectConfig", {})
+        psc_enabled = isinstance(psc_config, dict) and bool(
+            psc_config.get("enablePrivateServiceConnect")
+        )
+        if not network and not psc_enabled:
+          alerts.append("GCP_VERTEX_PUBLIC_ENDPOINT")
+          self.findings.append(
+              SAIFFinding(
+                  rule_id="GCP_VERTEX_PUBLIC_ENDPOINT",
+                  severity="HIGH",
+                  saif_pillar="Pillar 1: Strong Foundations",
+                  owasp_category="LLM01: Prompt Injection / Network Exposure",
+                  category="AI Endpoint Security",
+                  title=(
+                      "Vertex AI Endpoint Exposed Without Private Service"
+                      " Connect or VPC Peering"
+                  ),
+                  description=(
+                      f"Vertex AI resource '{res_name}' is accessible over"
+                      " public endpoints without private VPC peering or"
+                      " Private Service Connect."
+                  ),
+                  remediation=(
+                      "Deploy the Vertex AI Endpoint with `--network` or"
+                      " Private Service Connect"
+                      " (`--enable-private-service-connect`) and place"
+                      " `aiplatform.googleapis.com` inside a VPC Service"
+                      " Controls perimeter."
+                  ),
+                  location=res_name,
+                  url=console_url,
+              )
+          )
 
-        # Rule 5: Evaluate IAM Policies (GCP_IAM_PRIMITIVE_OR_PUBLIC)
-        for iam_entry in self.raw_iam_policies:
-            res_target = iam_entry.get("resource", f"projects/{self.project_id}")
-            policy = iam_entry.get("policy", {})
-            bindings = policy.get("bindings", [])
-            for b in bindings:
-                role = b.get("role", "")
-                members = b.get("members", [])
-                # Public access check
-                if any(m in ("allUsers", "allAuthenticatedUsers") for m in members):
-                    self.findings.append(
-                        SAIFFinding(
-                            rule_id="GCP_IAM_PRIMITIVE_OR_PUBLIC",
-                            severity="CRITICAL",
-                            saif_pillar="Pillar 4: Harmonized Controls",
-                            owasp_category="LLM06: Excessive Agency",
-                            category="Identity & Access",
-                            title=f"Public IAM Access ({role}) Granted to allUsers / allAuthenticatedUsers",
-                            description=f"Resource '{res_target}' grants role '{role}' to public principals ({', '.join(members)}).",
-                            remediation=f"Remove public IAM binding:\n```bash\ngcloud projects remove-iam-policy-binding {self.project_id} --member='allUsers' --role='{role}'\n```",
-                            location=res_target,
-                            url=build_console_url("cloudresourcemanager.googleapis.com/Project", res_target, self.project_id),
-                        )
-                    )
-                # Primitive role granted to Service Account
-                if role in ("roles/owner", "roles/editor"):
-                    sa_members = [m for m in members if m.startswith("serviceAccount:")]
-                    if sa_members:
-                        self.findings.append(
-                            SAIFFinding(
-                                rule_id="GCP_IAM_PRIMITIVE_OR_PUBLIC",
-                                severity="HIGH",
-                                saif_pillar="Pillar 4: Harmonized Controls",
-                                owasp_category="LLM06: Excessive Agency",
-                                category="Identity & Access",
-                                title=f"Service Account Granted Overly Permissive Primitive Role ({role})",
-                                description=f"Resource '{res_target}' grants primitive role '{role}' to service account(s): {', '.join(sa_members[:3])}.",
-                                remediation=f"Replace primitive role '{role}' with predefined least-privilege roles (e.g., `roles/aiplatform.user`, `roles/storage.objectViewer`).",
-                                location=res_target,
-                                url=build_console_url("cloudresourcemanager.googleapis.com/Project", res_target, self.project_id),
-                            )
-                        )
+      # Build compressed resource entry
+      pruned_inner = {
+          k: v for k, v in inner.items() if k not in STRIP_METADATA_KEYS
+      }
+      self.compressed_resources.append({
+          "resource": res_name,
+          "type": asset_type.split("/")[-1],
+          "location": location,
+          "console_url": console_url,
+          "deterministic_alerts": alerts,
+          "properties": pruned_inner,
+      })
 
-        # Rule 6: GCP_MODEL_ARMOR_MISSING
-        templates = self.model_armor_data.get("templates", [])
-        floor_settings = self.model_armor_data.get("floor_settings", [])
-        if not templates and not floor_settings:
-            sev = "HIGH" if has_vertex_or_ai else "MEDIUM"
+    # Rule 5: Evaluate IAM Policies (GCP_IAM_PRIMITIVE_OR_PUBLIC)
+    for iam_entry in self.raw_iam_policies:
+      res_target = iam_entry.get("resource", f"projects/{self.project_id}")
+      policy = iam_entry.get("policy", {})
+      bindings = policy.get("bindings", [])
+      for b in bindings:
+        role = b.get("role", "")
+        members = b.get("members", [])
+        # Public access check
+        public_principals = [
+            m for m in members if m in ("allUsers", "allAuthenticatedUsers")
+        ]
+        if public_principals:
+          self.findings.append(
+              SAIFFinding(
+                  rule_id="GCP_IAM_PRIMITIVE_OR_PUBLIC",
+                  severity="CRITICAL",
+                  saif_pillar="Pillar 4: Harmonized Controls",
+                  owasp_category="LLM06: Excessive Agency",
+                  category="Identity & Access",
+                  title=(
+                      f"Public IAM Access ({role}) Granted to"
+                      f" {', '.join(public_principals)}"
+                  ),
+                  description=(
+                      f"Resource '{res_target}' grants role '{role}' to public"
+                      f" principals ({', '.join(public_principals)})."
+                  ),
+                  remediation=self._build_public_iam_remediation(
+                      res_target, public_principals, role
+                  ),
+                  location=res_target,
+                  url=build_console_url(
+                      "cloudresourcemanager.googleapis.com/Project",
+                      res_target,
+                      self.project_id,
+                  ),
+              )
+          )
+        # Primitive role granted to Service Account
+        if role in ("roles/owner", "roles/editor"):
+          sa_members = [m for m in members if m.startswith("serviceAccount:")]
+          if sa_members:
             self.findings.append(
                 SAIFFinding(
-                    rule_id="GCP_MODEL_ARMOR_MISSING",
-                    severity=sev,
-                    saif_pillar="Pillar 3: Automated Defenses",
-                    owasp_category="LLM01: Prompt Injection",
-                    category="AI Guardrails",
-                    title="Model Armor Floor Settings & Templates Not Configured",
-                    description=f"Project '{self.project_id}' has no active Model Armor floor settings or prompt/response sanitization templates configured.",
-                    remediation=f"Configure Model Armor floor settings in Google Cloud Console (*Security > Model Armor*) or via REST API (`https://modelarmor.googleapis.com/v1/projects/{self.project_id}/locations/global/floorSettings`).",
-                    location=f"projects/{self.project_id}/locations/global/floorSettings",
-                    url=f"https://console.cloud.google.com/security/model-armor?project={self.project_id}",
+                    rule_id="GCP_IAM_PRIMITIVE_OR_PUBLIC",
+                    severity="HIGH",
+                    saif_pillar="Pillar 4: Harmonized Controls",
+                    owasp_category="LLM06: Excessive Agency",
+                    category="Identity & Access",
+                    title=(
+                        "Service Account Granted Overly Permissive Primitive"
+                        f" Role ({role})"
+                    ),
+                    description=(
+                        f"Resource '{res_target}' grants primitive role"
+                        f" '{role}' to service account(s):"
+                        f" {', '.join(sa_members[:3])}."
+                    ),
+                    remediation=(
+                        f"Replace primitive role '{role}' with predefined"
+                        " least-privilege roles (e.g.,"
+                        " `roles/aiplatform.user`,"
+                        " `roles/storage.objectViewer`)."
+                    ),
+                    location=res_target,
+                    url=build_console_url(
+                        "cloudresourcemanager.googleapis.com/Project",
+                        res_target,
+                        self.project_id,
+                    ),
                 )
             )
 
-    def scan(self) -> dict[str, Any]:
-        """Execute full discovery, rule evaluation, and compression pipeline."""
-        self.fetch_resources()
-        self.fetch_iam_policies()
-        self.fetch_model_armor()
-        self.compress_and_evaluate()
+    # Rule 6: GCP_MODEL_ARMOR_MISSING
+    templates = self.model_armor_data.get("templates", [])
+    floor_settings = self.model_armor_data.get("floor_settings", [])
+    active_floor_settings = [
+        fs for fs in floor_settings if _is_active_floor_setting(fs)
+    ]
+    if (
+        not self.model_armor_visibility_gap
+        and not templates
+        and not active_floor_settings
+    ):
+      sev = "HIGH" if has_vertex_or_ai else "MEDIUM"
+      self.findings.append(
+          SAIFFinding(
+              rule_id="GCP_MODEL_ARMOR_MISSING",
+              severity=sev,
+              saif_pillar="Pillar 3: Automated Defenses",
+              owasp_category="LLM01: Prompt Injection",
+              category="AI Guardrails",
+              title="Model Armor Floor Settings & Templates Not Configured",
+              description=(
+                  f"Project '{self.project_id}' has no active Model Armor floor"
+                  " settings or prompt/response sanitization templates"
+                  " configured."
+              ),
+              remediation=(
+                  "Enable and enforce Model Armor floor settings in Google"
+                  " Cloud Console (*Security > Model Armor*) or via GA"
+                  " `gcloud`:\n```bash\ngcloud model-armor floorsettings update"
+                  f" --full-uri=projects/{self.project_id}/locations/global/floorSetting"
+                  " --enable-floor-setting-enforcement=true"
+                  " --pi-and-jailbreak-filter-settings-enforcement=enabled\n```"
+              ),
+              location=(
+                  f"projects/{self.project_id}/locations/global/floorSetting"
+              ),
+              url=f"https://console.cloud.google.com/security/model-armor?project={self.project_id}",
+          )
+      )
 
-        raw_bytes = len(json.dumps(self.raw_resources)) + len(json.dumps(self.raw_iam_policies))
-        comp_bytes = len(json.dumps(self.compressed_resources))
-        reduction = round((1.0 - (comp_bytes / max(raw_bytes, 1))) * 100.0, 1) if raw_bytes > 0 else 0.0
+  def scan(self) -> dict[str, Any]:
+    """Execute full discovery, rule evaluation, and compression pipeline."""
+    self.fetch_resources()
+    self.fetch_iam_policies()
+    self.fetch_model_armor()
+    self.compress_and_evaluate()
 
-        severity_order = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
-        sorted_findings = sorted(
-            self.findings,
-            key=lambda f: severity_order.index(f.severity) if f.severity in severity_order else 99,
-        )
+    raw_bytes = len(json.dumps(self.raw_resources)) + len(
+        json.dumps(self.raw_iam_policies)
+    )
+    comp_bytes = len(json.dumps(self.compressed_resources))
+    reduction = (
+        round((1.0 - (comp_bytes / max(raw_bytes, 1))) * 100.0, 1)
+        if self.raw_resources and raw_bytes > 0
+        else 0.0
+    )
 
-        return {
-            "project_id": self.project_id,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "coverage": self.coverage,
-            "stats": {
-                "raw_resources_count": len(self.raw_resources),
-                "compressed_resources_count": len(self.compressed_resources),
-                "raw_payload_bytes": raw_bytes,
-                "compressed_payload_bytes": comp_bytes,
-                "compression_reduction_pct": reduction,
-                "findings_count": len(sorted_findings),
-            },
-            "findings": [asdict(f) for f in sorted_findings],
-            "compressed_topology": self.compressed_resources,
-            "model_armor": self.model_armor_data,
-        }
+    severity_order = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+    sorted_findings = sorted(
+        self.findings,
+        key=lambda f: severity_order.index(f.severity)
+        if f.severity in severity_order
+        else 99,
+    )
+
+    return {
+        "project_id": self.project_id,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "coverage": self.coverage,
+        "stats": {
+            "raw_resources_count": len(self.raw_resources),
+            "compressed_resources_count": len(self.compressed_resources),
+            "raw_payload_bytes": raw_bytes,
+            "compressed_payload_bytes": comp_bytes,
+            "compression_reduction_pct": reduction,
+            "findings_count": len(sorted_findings),
+        },
+        "findings": [dataclasses.asdict(f) for f in sorted_findings],
+        "compressed_topology": self.compressed_resources,
+        "model_armor": self.model_armor_data,
+    }
 
 
 def format_gcp_markdown_report(scan_result: dict[str, Any]) -> str:
-    """Render a standardized SAIF_AUDIT_REPORT.md markdown document from scan results."""
-    project_id = scan_result.get("project_id", "unknown")
-    findings = scan_result.get("findings", [])
-    coverage = scan_result.get("coverage", {})
-    stats = scan_result.get("stats", {})
+  """Render a standardized SAIF_AUDIT_REPORT.md markdown document from scan results."""
+  project_id = scan_result.get("project_id", "unknown")
+  findings = scan_result.get("findings", [])
+  coverage = scan_result.get("coverage", {})
+  stats = scan_result.get("stats", {})
 
-    counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
-    for f in findings:
-        sev = f.get("severity", "LOW")
-        counts[sev] = counts.get(sev, 0) + 1
+  counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+  for f in findings:
+    sev = f.get("severity", "LOW")
+    counts[sev] = counts.get(sev, 0) + 1
 
-    if counts["CRITICAL"] > 0:
-        posture = "🔴 FAIL (Critical SAIF Security Violations Detected)"
-    elif counts["HIGH"] > 0:
-        posture = "🟠 CONDITIONAL PASS (High-Severity Remediation Required)"
+  resources_failed = str(
+      coverage.get("Cloud Asset Inventory (Resources)", "")
+  ).startswith("❌")
+  iam_failed = str(
+      coverage.get("Cloud Asset Inventory (IAM Policies)", "")
+  ).startswith("❌")
+  model_armor_failed = str(
+      coverage.get("Model Armor Guardrails API", "")
+  ).startswith("❌")
+  scan_incomplete = resources_failed or iam_failed
+
+  if (
+      scan_incomplete
+      and stats.get("raw_resources_count", 0) == 0
+      and counts["CRITICAL"] == 0
+  ):
+    posture = "⚪ INCOMPLETE / NOT SCANNED (Audit Coverage Blocked)"
+  elif counts["CRITICAL"] > 0:
+    if scan_incomplete:
+      posture = (
+          "🔴 FAIL (Critical SAIF Security Violations Detected; Incomplete"
+          " Coverage)"
+      )
     else:
-        posture = "🟢 PASS (Strong SAIF Baseline Posture)"
+      posture = "🔴 FAIL (Critical SAIF Security Violations Detected)"
+  elif scan_incomplete:
+    posture = "⚪ INCOMPLETE (Audit Coverage Blocked - Partial Results Only)"
+  elif counts["HIGH"] > 0:
+    posture = "🟠 CONDITIONAL PASS (High-Severity Remediation Required)"
+  else:
+    posture = "🟢 PASS (Strong SAIF Baseline Posture)"
 
-    pillars = {
-        "Pillar 1: Strong Foundations": {"crit": 0, "high": 0, "med": 0},
-        "Pillar 2: Detection & Monitoring": {"crit": 0, "high": 0, "med": 0},
-        "Pillar 3: Automated Defenses": {"crit": 0, "high": 0, "med": 0},
-        "Pillar 4: Harmonized Controls": {"crit": 0, "high": 0, "med": 0},
-        "Pillar 5: Continuous Evaluation": {"crit": 0, "high": 0, "med": 0},
-        "Pillar 6: Contextual Governance": {"crit": 0, "high": 0, "med": 0},
-    }
-    for f in findings:
-        p_name = f.get("saif_pillar", "")
-        sev = f.get("severity", "LOW")
-        for key in pillars:
-            if key.split(":")[0] in p_name:
-                if sev == "CRITICAL":
-                    pillars[key]["crit"] += 1
-                elif sev == "HIGH":
-                    pillars[key]["high"] += 1
-                elif sev == "MEDIUM":
-                    pillars[key]["med"] += 1
+  pillars = {
+      "Pillar 1: Strong Foundations": {
+          "crit": 0,
+          "high": 0,
+          "med": 0,
+          "low": 0,
+      },
+      "Pillar 2: Detection & Monitoring": {
+          "crit": 0,
+          "high": 0,
+          "med": 0,
+          "low": 0,
+      },
+      "Pillar 3: Automated Defenses": {
+          "crit": 0,
+          "high": 0,
+          "med": 0,
+          "low": 0,
+      },
+      "Pillar 4: Harmonized Controls": {
+          "crit": 0,
+          "high": 0,
+          "med": 0,
+          "low": 0,
+      },
+      "Pillar 5: Continuous Evaluation": {
+          "crit": 0,
+          "high": 0,
+          "med": 0,
+          "low": 0,
+      },
+      "Pillar 6: Contextual Governance": {
+          "crit": 0,
+          "high": 0,
+          "med": 0,
+          "low": 0,
+      },
+  }
+  for f in findings:
+    p_name = f.get("saif_pillar", "")
+    sev = f.get("severity", "LOW")
+    for key in pillars:
+      if key.split(":")[0] in p_name:
+        if sev == "CRITICAL":
+          pillars[key]["crit"] += 1
+        elif sev == "HIGH":
+          pillars[key]["high"] += 1
+        elif sev == "MEDIUM":
+          pillars[key]["med"] += 1
+        elif sev == "LOW":
+          pillars[key]["low"] += 1
 
-    lines = [
-        f"# 🛡️ SAIFGuard Security Audit Report — GCP Project `{project_id}`",
-        "",
-        f"**Overall Posture Score**: {posture}  ",
-        f"**Audit Timestamp**: `{scan_result.get('timestamp', '')}`  ",
-        f"**Resources Inspected**: `{stats.get('raw_resources_count', 0)}` assets (`{stats.get('compression_reduction_pct', 0)}%` payload compression)  ",
-        f"**Total Findings**: `{len(findings)}` (`{counts['CRITICAL']}` Critical, `{counts['HIGH']}` High, `{counts['MEDIUM']}` Medium, `{counts['LOW']}` Low)",
-        "",
-        "---",
-        "",
-        "## 1. Executive Summary Scorecard (Google SAIF 6 Pillars)",
-        "",
-        "| SAIF Pillar | Critical | High | Medium | Status |",
-        "| :--- | :---: | :---: | :---: | :--- |",
-    ]
-    for p_label, p_counts in pillars.items():
-        status = "🔴 Action Required" if p_counts["crit"] > 0 else ("🟠 Review Needed" if p_counts["high"] > 0 else "🟢 Compliant")
-        lines.append(f"| **{p_label}** | {p_counts['crit']} | {p_counts['high']} | {p_counts['med']} | {status} |")
-
-    lines.extend([
-        "",
-        "---",
-        "",
-        "## 2. Audit Coverage & API Visibility",
-        "",
-        "| GCP Security Sensor / API | Audit Status |",
-        "| :--- | :--- |",
-    ])
-    for api_label, cov_status in coverage.items():
-        lines.append(f"| **{api_label}** | {cov_status} |")
-
-    lines.extend([
-        "",
-        "---",
-        "",
-        "## 3. Detailed Security Findings & GA Remediation",
-        "",
-    ])
-
-    if not findings:
-        lines.append("✅ **No deterministic SAIF violations detected across scanned resources.**")
+  lines = [
+      f"# 🛡️ SAIFGuard Security Audit Report — GCP Project `{project_id}`",
+      "",
+      f"**Overall Posture Score**: {posture}  ",
+      f"**Audit Timestamp**: `{scan_result.get('timestamp', '')}`  ",
+      (
+          f"**Resources Inspected**: `{stats.get('raw_resources_count', 0)}`"
+          f" assets (`{stats.get('compression_reduction_pct', 0)}%` payload"
+          " compression)  "
+      ),
+      (
+          f"**Total Findings**: `{len(findings)}` (`{counts['CRITICAL']}`"
+          f" Critical, `{counts['HIGH']}` High, `{counts['MEDIUM']}` Medium,"
+          f" `{counts['LOW']}` Low)"
+      ),
+      "",
+      "---",
+      "",
+      "## 1. Executive Summary Scorecard (Google SAIF 6 Pillars)",
+      "",
+      "| SAIF Pillar | Critical | High | Medium | Low | Status |",
+      "| :--- | :---: | :---: | :---: | :---: | :--- |",
+  ]
+  for p_label, p_counts in pillars.items():
+    if p_counts["crit"] > 0:
+      status = "🔴 Action Required"
+    elif p_counts["high"] > 0:
+      status = "🟠 Review Needed"
+    elif p_counts["med"] > 0:
+      status = "🟡 Review Recommended"
+    elif p_counts["low"] > 0:
+      status = "🟢 Low Risk"
+    elif scan_incomplete or (model_armor_failed and "Pillar 3" in p_label):
+      status = "⚪ Not Assessed"
     else:
-        for idx, f in enumerate(findings, start=1):
-            sev = f.get("severity", "LOW")
-            icon = "🔴" if sev == "CRITICAL" else ("🟠" if sev == "HIGH" else ("🟡" if sev == "MEDIUM" else "🟢"))
-            url = f.get("url", "")
-            loc = f.get("location", "")
-            loc_link = f"[`{loc}`]({url})" if url else f"`{loc}`"
-            lines.extend([
-                f"### {idx}. {icon} [{sev}] {f.get('title')} (`{f.get('rule_id')}`)",
-                f"- **SAIF Pillar**: {f.get('saif_pillar')}",
-                f"- **OWASP LLM Category**: {f.get('owasp_category')}",
-                f"- **Resource Location**: {loc_link}",
-                f"- **Risk Description**: {f.get('description')}",
-                f"- **GA Remediation**:",
-                f"{f.get('remediation')}",
-                "",
-            ])
+      status = "🟢 Compliant"
+    lines.append(
+        f"| **{p_label}** | {p_counts['crit']} | {p_counts['high']} |"
+        f" {p_counts['med']} | {p_counts['low']} | {status} |"
+    )
 
-    lines.extend([
-        "---",
-        "",
-        "## 4. Formal Security Sign-Off Block",
-        "",
-        "| Role | Name / Identifier | Decision | Date |",
-        "| :--- | :--- | :--- | :--- |",
-        "| **FDE Security Lead** | `SAIFGuard Automated Auditor` | Pending Remediation Review | — |",
-        "| **Customer CISO / AppSec Lead** | — | ⬜ Approved / ⬜ Conditional | — |",
-        "",
-    ])
+  lines.extend([
+      "",
+      "---",
+      "",
+      "## 2. Audit Coverage & API Visibility",
+      "",
+      "| GCP Security Sensor / API | Audit Status |",
+      "| :--- | :--- |",
+  ])
+  for api_label, cov_status in coverage.items():
+    lines.append(f"| **{api_label}** | {cov_status} |")
 
-    return "\n".join(lines)
+  lines.extend([
+      "",
+      "---",
+      "",
+      "## 3. Detailed Security Findings & GA Remediation",
+      "",
+  ])
+
+  if not findings:
+    if scan_incomplete:
+      lines.append(
+          "⚠️ **Audit coverage is incomplete; no resources could be evaluated"
+          " cleanly.**"
+      )
+    else:
+      lines.append(
+          "✅ **No deterministic SAIF violations detected across scanned"
+          " resources.**"
+      )
+  else:
+    for idx, f in enumerate(findings, start=1):
+      sev = f.get("severity", "LOW")
+      icon = {"CRITICAL": "🔴", "HIGH": "🟠", "MEDIUM": "🟡"}.get(sev, "🟢")
+      url = f.get("url", "")
+      loc = f.get("location", "")
+      loc_link = f"[`{loc}`]({url})" if url else f"`{loc}`"
+      lines.extend([
+          f"### {idx}. {icon} [{sev}] {f.get('title')} (`{f.get('rule_id')}`)",
+          f"- **SAIF Pillar**: {f.get('saif_pillar')}",
+          f"- **OWASP LLM Category**: {f.get('owasp_category')}",
+          f"- **Resource Location**: {loc_link}",
+          f"- **Risk Description**: {f.get('description')}",
+          "- **GA Remediation**:",
+          f"{f.get('remediation')}",
+          "",
+      ])
+
+  lines.extend([
+      "---",
+      "",
+      "## 4. Formal Security Sign-Off Block",
+      "",
+      "| Role | Name / Identifier | Decision | Date |",
+      "| :--- | :--- | :--- | :--- |",
+      (
+          "| **FDE Security Lead** | `SAIFGuard Automated Auditor` | Pending"
+          " Remediation Review | — |"
+      ),
+      (
+          "| **Customer CISO / AppSec Lead** | — | ⬜ Approved / ⬜ Conditional"
+          " | — |"
+      ),
+      "",
+  ])
+
+  return "\n".join(lines)
 
 
 def format_sarif(scan_result: dict[str, Any]) -> str:
-    """Export findings in standard SARIF 2.1.0 format for GitHub / GitLab code scanning."""
-    findings = scan_result.get("findings", [])
-    results = []
-    for f in findings:
-        sev = f.get("severity", "LOW")
-        level = "error" if sev in ("CRITICAL", "HIGH") else "warning"
-        results.append({
-            "ruleId": f.get("rule_id"),
-            "level": level,
-            "message": {"text": f"{f.get('title')}: {f.get('description')}"},
-            "locations": [
-                {
-                    "physicalLocation": {
-                        "artifactLocation": {"uri": f.get("location", "gcp-project")},
-                    }
-                }
-            ],
-        })
-
-    sarif_doc = {
-        "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": "SAIFGuard GCP Security Scanner",
-                        "version": "0.2.0",
-                        "informationUri": "https://saif.google",
-                    }
-                },
-                "results": results,
+  """Export findings in standard SARIF 2.1.0 format for GitHub / GitLab code scanning."""
+  findings = scan_result.get("findings", [])
+  results = []
+  for f in findings:
+    sev = f.get("severity", "LOW")
+    level = "error" if sev in ("CRITICAL", "HIGH") else "warning"
+    results.append({
+        "ruleId": f.get("rule_id"),
+        "level": level,
+        "message": {"text": f"{f.get('title')}: {f.get('description')}"},
+        "locations": [{
+            "physicalLocation": {
+                "artifactLocation": {"uri": f.get("location", "gcp-project")},
             }
-        ],
-    }
-    return json.dumps(sarif_doc, indent=2)
+        }],
+    })
+
+  sarif_doc = {
+      "$schema": (
+          "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json"
+      ),
+      "version": "2.1.0",
+      "runs": [{
+          "tool": {
+              "driver": {
+                  "name": "SAIFGuard GCP Security Scanner",
+                  "version": "0.2.0",
+                  "informationUri": "https://saif.google",
+              }
+          },
+          "results": results,
+      }],
+  }
+  return json.dumps(sarif_doc, indent=2)
 
 
 def scan_gcp_project(
@@ -859,59 +1560,102 @@ def scan_gcp_project(
     mock_iam_path: str | None = None,
     mock_model_armor_path: str | None = None,
 ) -> dict[str, Any]:
-    """Programmatic entrypoint for ADK tools and CLI."""
-    scanner = GCPProjectScanner(
-        project_id=project_id,
-        mock_assets_path=mock_assets_path,
-        mock_iam_path=mock_iam_path,
-        mock_model_armor_path=mock_model_armor_path,
-    )
-    return scanner.scan()
+  """Runs a full SAIF security scan against a GCP project or mock fixtures.
+
+  Args:
+    project_id: Target GCP project ID to audit.
+    mock_assets_path: Optional path to a local Cloud Asset JSON fixture. When
+      `None`, queries live GCP assets via SDK or `gcloud`.
+    mock_iam_path: Optional path to a local IAM policy JSON fixture. When
+      `None`, queries live GCP IAM policies via SDK or `gcloud`.
+    mock_model_armor_path: Optional path to a local Model Armor JSON fixture.
+      When `None`, queries the live Model Armor API (or skips live calls when
+      asset mocks are active).
+
+  Returns:
+    Structured scan report dictionary containing coverage, findings, compressed
+    topology, and reduction stats.
+  """
+  scanner = GCPProjectScanner(
+      project_id=project_id,
+      mock_assets_path=mock_assets_path,
+      mock_iam_path=mock_iam_path,
+      mock_model_armor_path=mock_model_armor_path,
+  )
+  return scanner.scan()
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="SAIFGuard Deterministic GCP Project Scanner")
-    parser.add_argument("--project", required=True, help="Target GCP Project ID to audit")
-    parser.add_argument("--format", choices=["markdown", "json", "sarif", "summary"], default="markdown")
-    parser.add_argument("--output", default=None, help="Write report output to file (e.g. SAIF_AUDIT_REPORT.md)")
-    parser.add_argument("--fail-on", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"], default=None)
-    parser.add_argument("--mock-assets", default=None, help="Path to mock Cloud Asset JSON fixture")
-    parser.add_argument("--mock-iam", default=None, help="Path to mock IAM policies JSON fixture")
-    parser.add_argument("--mock-model-armor", default=None, help="Path to mock Model Armor JSON fixture")
+  parser = argparse.ArgumentParser(
+      description="SAIFGuard Deterministic GCP Project Scanner"
+  )
+  parser.add_argument(
+      "--project", required=True, help="Target GCP Project ID to audit"
+  )
+  parser.add_argument(
+      "--format",
+      choices=["markdown", "json", "sarif", "summary"],
+      default="markdown",
+  )
+  parser.add_argument(
+      "--output",
+      default=None,
+      help="Write report output to file (e.g. SAIF_AUDIT_REPORT.md)",
+  )
+  parser.add_argument(
+      "--fail-on", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"], default=None
+  )
+  parser.add_argument(
+      "--mock-assets",
+      default=None,
+      help="pathlib.Path to mock Cloud Asset JSON fixture",
+  )
+  parser.add_argument(
+      "--mock-iam",
+      default=None,
+      help="pathlib.Path to mock IAM policies JSON fixture",
+  )
+  parser.add_argument(
+      "--mock-model-armor",
+      default=None,
+      help="pathlib.Path to mock Model Armor JSON fixture",
+  )
 
-    args = parser.parse_args()
-    result = scan_gcp_project(
-        project_id=args.project,
-        mock_assets_path=args.mock_assets,
-        mock_iam_path=args.mock_iam,
-        mock_model_armor_path=args.mock_model_armor,
+  args = parser.parse_args()
+  result = scan_gcp_project(
+      project_id=args.project,
+      mock_assets_path=args.mock_assets,
+      mock_iam_path=args.mock_iam,
+      mock_model_armor_path=args.mock_model_armor,
+  )
+
+  if args.format == "json":
+    out_text = json.dumps(result, indent=2)
+  elif args.format == "sarif":
+    out_text = format_sarif(result)
+  elif args.format == "summary":
+    findings = result.get("findings", [])
+    out_text = (
+        f"GCP Project '{args.project}': {len(findings)} SAIF findings detected."
     )
+  else:
+    out_text = format_gcp_markdown_report(result)
 
-    if args.format == "json":
-        out_text = json.dumps(result, indent=2)
-    elif args.format == "sarif":
-        out_text = format_sarif(result)
-    elif args.format == "summary":
-        findings = result.get("findings", [])
-        out_text = f"GCP Project '{args.project}': {len(findings)} SAIF findings detected."
-    else:
-        out_text = format_gcp_markdown_report(result)
+  if args.output:
+    pathlib.Path(args.output).write_text(out_text, encoding="utf-8")
+    print(f"✓ Saved SAIF GCP Audit Report to: {args.output}")
+  else:
+    print(out_text)
 
-    if args.output:
-        Path(args.output).write_text(out_text, encoding="utf-8")
-        print(f"✓ Saved SAIF GCP Audit Report to: {args.output}")
-    else:
-        print(out_text)
-
-    if args.fail_on:
-        thresholds = ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
-        min_idx = thresholds.index(args.fail_on)
-        for f in result.get("findings", []):
-            sev = f.get("severity", "LOW")
-            if sev in thresholds and thresholds.index(sev) >= min_idx:
-                return 1
-    return 0
+  if args.fail_on:
+    thresholds = ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+    min_idx = thresholds.index(args.fail_on)
+    for f in result.get("findings", []):
+      sev = f.get("severity", "LOW")
+      if sev in thresholds and thresholds.index(sev) >= min_idx:
+        return 1
+  return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+  sys.exit(main())
