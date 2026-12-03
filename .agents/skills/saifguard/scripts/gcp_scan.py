@@ -113,6 +113,10 @@ STRIP_METADATA_KEYS: frozenset[str] = frozenset({
 
 _CLOUD_RUN_SERVICE_RE = re.compile(r"/locations/([^/]+)/services/([^/]+)")
 _REGIONAL_BACKEND_RE = re.compile(r"/regions/([^/]+)/")
+_VERTEX_ENDPOINT_RE = re.compile(r"/locations/([^/]+)/endpoints/([^/]+)")
+_VERTEX_REASONING_ENGINE_RE = re.compile(
+    r"/locations/([^/]+)/reasoningEngines/([^/]+)"
+)
 _DEFAULT_MODEL_ARMOR_REGIONS: tuple[str, ...] = ("us-central1", "europe-west1")
 _MODEL_ARMOR_SUPPORTED_REGIONS: frozenset[str] = frozenset({
     "us-central1",
@@ -255,20 +259,57 @@ def build_console_url(
   if "run.googleapis.com/Service" in asset_type:
     m = _CLOUD_RUN_SERVICE_RE.search(resource_name)
     if m:
-      return f"https://console.cloud.google.com/run/detail/{m.group(1)}/{m.group(2)}/metrics?project={project_id}"
+      return (
+          f"https://console.cloud.google.com/run/detail/{m.group(1)}/"
+          f"{m.group(2)}/observability/metrics?project={project_id}"
+      )
     return f"https://console.cloud.google.com/run?project={project_id}"
   if "sqladmin.googleapis.com/Instance" in asset_type:
     return f"https://console.cloud.google.com/sql/instances/{short_name}/overview?project={project_id}"
   if "bigquery.googleapis.com/Dataset" in asset_type:
     return f"https://console.cloud.google.com/bigquery?project={project_id}&d={short_name}&p={project_id}&page=dataset"
   if "compute.googleapis.com/BackendService" in asset_type:
-    return f"https://console.cloud.google.com/net-services/loadbalancing/backends/details/http/{short_name}?project={project_id}"
+    reg_match = _REGIONAL_BACKEND_RE.search(resource_name)
+    if reg_match:
+      return (
+          "https://console.cloud.google.com/net-services/loadbalancing/"
+          f"backends/details/regionalBackendService/{reg_match.group(1)}/"
+          f"{short_name}/details?project={project_id}"
+      )
+    return (
+        "https://console.cloud.google.com/net-services/loadbalancing/"
+        f"backends/details/backendService/{short_name}/details"
+        f"?project={project_id}"
+    )
   if "compute.googleapis.com/SecurityPolicy" in asset_type:
+    reg_match = _REGIONAL_BACKEND_RE.search(resource_name)
+    if reg_match:
+      return (
+          "https://console.cloud.google.com/net-security/securitypolicies/"
+          f"details/regions/{reg_match.group(1)}/{short_name}"
+          f"?project={project_id}"
+      )
     return f"https://console.cloud.google.com/net-security/securitypolicies/details/{short_name}?project={project_id}"
   if "iam.googleapis.com/ServiceAccount" in asset_type:
     return f"https://console.cloud.google.com/iam-admin/serviceaccounts?project={project_id}"
+  if "aiplatform.googleapis.com/ReasoningEngine" in asset_type:
+    m = _VERTEX_REASONING_ENGINE_RE.search(resource_name)
+    if m:
+      return (
+          "https://console.cloud.google.com/agent-platform/runtimes/"
+          f"locations/{m.group(1)}/agent-engines/{m.group(2)}/dashboard"
+          f"?project={project_id}"
+      )
+    return f"https://console.cloud.google.com/agent-platform/runtimes?project={project_id}"
   if "aiplatform.googleapis.com" in asset_type:
-    return f"https://console.cloud.google.com/vertex-ai/endpoints?project={project_id}"
+    m = _VERTEX_ENDPOINT_RE.search(resource_name)
+    if m:
+      return (
+          "https://console.cloud.google.com/vertex-ai/online-prediction/"
+          f"locations/{m.group(1)}/endpoints/{m.group(2)}"
+          f"?project={project_id}"
+      )
+    return f"https://console.cloud.google.com/vertex-ai/online-prediction/endpoints?project={project_id}"
   if "cloudresourcemanager.googleapis.com/Project" in asset_type:
     return (
         f"https://console.cloud.google.com/iam-admin/iam?project={project_id}"
@@ -1263,7 +1304,7 @@ class GCPProjectScanner:
               location=(
                   f"projects/{self.project_id}/locations/global/floorSetting"
               ),
-              url=f"https://console.cloud.google.com/security/model-armor?project={self.project_id}",
+              url=f"https://console.cloud.google.com/security/modelarmor/settings?project={self.project_id}",
           )
       )
 

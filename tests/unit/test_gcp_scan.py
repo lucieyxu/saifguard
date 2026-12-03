@@ -268,6 +268,56 @@ class TestGCPProjectScanner(unittest.TestCase):
         self.assertNotIn("🟢 Compliant", report)
         self.assertIn("⚪ Not Assessed", report)
 
+    def test_build_console_url_routes(self):
+        self.assertEqual(
+            gcp_scan.build_console_url(
+                "compute.googleapis.com/BackendService",
+                "//compute.googleapis.com/projects/example-project/global/backendServices/ai-gateway",
+                "example-project",
+            ),
+            "https://console.cloud.google.com/net-services/loadbalancing/backends/details/backendService/ai-gateway/details?project=example-project",
+        )
+        self.assertEqual(
+            gcp_scan.build_console_url(
+                "compute.googleapis.com/BackendService",
+                "//compute.googleapis.com/projects/example-project/regions/europe-west1/backendServices/ai-gateway",
+                "example-project",
+            ),
+            "https://console.cloud.google.com/net-services/loadbalancing/backends/details/regionalBackendService/europe-west1/ai-gateway/details?project=example-project",
+        )
+        self.assertEqual(
+            gcp_scan.build_console_url(
+                "compute.googleapis.com/SecurityPolicy",
+                "//compute.googleapis.com/projects/example-project/regions/europe-west1/securityPolicies/waf-policy",
+                "example-project",
+            ),
+            "https://console.cloud.google.com/net-security/securitypolicies/details/regions/europe-west1/waf-policy?project=example-project",
+        )
+        self.assertEqual(
+            gcp_scan.build_console_url(
+                "run.googleapis.com/Service",
+                "//run.googleapis.com/projects/example-project/locations/europe-west1/services/demo-agent",
+                "example-project",
+            ),
+            "https://console.cloud.google.com/run/detail/europe-west1/demo-agent/observability/metrics?project=example-project",
+        )
+        self.assertEqual(
+            gcp_scan.build_console_url(
+                "aiplatform.googleapis.com/Endpoint",
+                "//aiplatform.googleapis.com/projects/example-project/locations/us-central1/endpoints/1",
+                "example-project",
+            ),
+            "https://console.cloud.google.com/vertex-ai/online-prediction/locations/us-central1/endpoints/1?project=example-project",
+        )
+        self.assertEqual(
+            gcp_scan.build_console_url(
+                "aiplatform.googleapis.com/ReasoningEngine",
+                "//aiplatform.googleapis.com/projects/12345/locations/europe-west1/reasoningEngines/999",
+                "example-project",
+            ),
+            "https://console.cloud.google.com/agent-platform/runtimes/locations/europe-west1/agent-engines/999/dashboard?project=example-project",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
