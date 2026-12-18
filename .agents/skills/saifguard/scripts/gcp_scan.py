@@ -898,6 +898,42 @@ class GCPProjectScanner:
                 )
                 break
 
+        # Rule 1d: GCP_CLOUD_ARMOR_VERBOSE_LOGGING (advisory LOW)
+        adv_opts = inner.get("advancedOptionsConfig") or {}
+        if (
+            isinstance(adv_opts, dict)
+            and str(adv_opts.get("logLevel", "")).upper() == "VERBOSE"
+        ):
+          alerts.append("GCP_CLOUD_ARMOR_VERBOSE_LOGGING")
+          self.findings.append(
+              SAIFFinding(
+                  rule_id="GCP_CLOUD_ARMOR_VERBOSE_LOGGING",
+                  severity="LOW",
+                  saif_pillar="Pillar 2: Detection & Monitoring",
+                  owasp_category="LLM02: Sensitive Information Disclosure",
+                  category="Network & WAF",
+                  title=(
+                      "Cloud Armor Security Policy Uses Persistent VERBOSE"
+                      " Logging"
+                  ),
+                  description=(
+                      f"Security policy '{policy_name}' has `logLevel=VERBOSE`,"
+                      " which logs matched WAF payload/header snippets and"
+                      " increases Cloud Logging volume."
+                  ),
+                  remediation=(
+                      "Use `NORMAL` logging for production baselines and enable"
+                      " `VERBOSE` only during active rule"
+                      " tuning:\n```bash\ngcloud compute security-policies"
+                      f" update {policy_name} --log-level=NORMAL"
+                      f"{' ' + scope_flag if region else ''}"
+                      f" --project={self.project_id}\n```"
+                  ),
+                  location=res_name,
+                  url=console_url,
+              )
+          )
+
       # Rule 2: GCP_CMEK_MISSING on Buckets, Cloud SQL, BigQuery, Vertex AI
       if asset_type == "storage.googleapis.com/Bucket":
         enc = inner.get("encryption", {}) or {}

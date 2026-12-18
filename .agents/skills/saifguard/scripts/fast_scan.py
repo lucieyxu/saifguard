@@ -646,6 +646,18 @@ class SAIFScanner:
             block_lines=block_content,
             all_lines=lines,
         )
+        if res_type in (
+            "google_compute_security_policy",
+            "google_compute_region_security_policy",
+        ):
+          self._check_cloud_armor_verbose_logging(
+              file_path=file_path,
+              res_type=res_type,
+              res_name=res_name,
+              start_line=line_no,
+              block_lines=block_content,
+              all_lines=lines,
+          )
         if res_type == "google_compute_security_policy":
           inline_rules = self._extract_cloud_armor_inline_rules(block_content)
           self._check_cloud_armor_rule_priorities(
@@ -857,6 +869,53 @@ class SAIFScanner:
                 ),
             )
         )
+
+  def _check_cloud_armor_verbose_logging(
+      self,
+      file_path: pathlib.Path,
+      res_type: str,
+      res_name: str,
+      start_line: int,
+      block_lines: list[str],
+      all_lines: list[str],
+  ) -> None:
+    """Flag permanent VERBOSE Cloud Armor logging in IaC as a low-severity advisory."""
+    for offset, raw_line in enumerate(block_lines):
+      stripped = raw_line.lstrip()
+      if stripped.startswith(("#", "//")):
+        continue
+      code_line = self._strip_hcl_comment(raw_line)
+      if not re.search(
+          r'\blog_level\s*=\s*"VERBOSE"', code_line, re.IGNORECASE
+      ):
+        continue
+      cur_line = start_line + offset
+      if self.is_rule_suppressed(
+          "TF_CLOUD_ARMOR_VERBOSE_LOGGING", file_path, cur_line, all_lines
+      ):
+        continue
+      self._record_finding(
+          Finding(
+              rule_id="TF_CLOUD_ARMOR_VERBOSE_LOGGING",
+              severity="LOW",
+              saif_pillar="Pillar 2: Detection & Monitoring",
+              owasp_category="LLM02: Sensitive Information Disclosure",
+              file_path=str(file_path.relative_to(self.root_dir)),
+              line_number=cur_line,
+              message=(
+                  f"Cloud Armor policy '{res_type}.{res_name}' sets"
+                  ' `log_level = "VERBOSE"`; persistent verbose logging'
+                  " captures matched request headers/payload snippets and"
+                  " increases log volume."
+              ),
+              snippet=raw_line.strip(),
+              remediation=(
+                  'Use `log_level = "NORMAL"` (default) for production'
+                  ' baselines and reserve `"VERBOSE"` for temporary rule'
+                  " tuning/troubleshooting."
+              ),
+          )
+      )
 
   def _parse_cloud_armor_rule_block(
       self, rule_block: str

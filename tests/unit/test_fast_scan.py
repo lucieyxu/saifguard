@@ -461,6 +461,46 @@ class TestSAIFScanner(unittest.TestCase):
             self.assertIn("capturing", combined.lower())
             self.assertIn("lookaround", combined.lower())
 
+    def test_terraform_cloud_armor_verbose_logging_flagged_as_low(self):
+        with tempfile.TemporaryDirectory(prefix="saif_ca_log_") as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "logging.tf").write_text(
+                textwrap.dedent("""\
+                    resource "google_compute_security_policy" "verbose_policy" {
+                      name = "verbose-policy"
+                      advanced_options_config {
+                        log_level = "VERBOSE"
+                      }
+                    }
+
+                    resource "google_compute_region_security_policy" "regional_verbose" {
+                      name   = "regional-verbose"
+                      region = "me-central2"
+                      type   = "CLOUD_ARMOR"
+                      advanced_options_config {
+                        log_level = "VERBOSE"
+                      }
+                    }
+
+                    resource "google_compute_security_policy" "normal_policy" {
+                      name = "normal-policy"
+                      advanced_options_config {
+                        log_level = "NORMAL"
+                      }
+                    }
+                """),
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            findings = scanner.scan()
+            log_findings = [
+                f for f in findings if f.rule_id == "TF_CLOUD_ARMOR_VERBOSE_LOGGING"
+            ]
+            self.assertEqual(len(log_findings), 2)
+            for finding in log_findings:
+                self.assertEqual(finding.severity, "LOW")
+                self.assertIn("NORMAL", finding.remediation)
+
     def test_terraform_iam_overprivileged(self):
         tf_file = self.fixtures_dir / "terraform" / "iam_editor_binding.tf"
         scanner = SAIFScanner(self.fixtures_dir)

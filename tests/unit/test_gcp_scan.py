@@ -576,6 +576,67 @@ class TestGCPProjectScanner(unittest.TestCase):
             self.assertEqual(by_loc["short-circuit-policy"]["severity"], "HIGH")
             self.assertEqual(by_loc["preview-ordering-policy"]["severity"], "MEDIUM")
 
+    def test_gcp_scan_flags_cloud_armor_verbose_logging_as_low(self):
+        with tempfile.TemporaryDirectory(prefix="saif_gcp_log_") as tmp:
+            tmp_dir = Path(tmp)
+            assets_path = tmp_dir / "assets.json"
+            iam_path = tmp_dir / "iam.json"
+            ma_path = tmp_dir / "ma.json"
+            assets_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "assetType": "compute.googleapis.com/SecurityPolicy",
+                            "name": "//compute.googleapis.com/projects/example-project/global/securityPolicies/verbose-waf",
+                            "location": "global",
+                            "resource": {
+                                "data": {
+                                    "name": "verbose-waf",
+                                    "advancedOptionsConfig": {"logLevel": "VERBOSE"},
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "compute.googleapis.com/SecurityPolicy",
+                            "name": "//compute.googleapis.com/projects/example-project/global/securityPolicies/normal-waf",
+                            "location": "global",
+                            "resource": {
+                                "data": {
+                                    "name": "normal-waf",
+                                    "advancedOptionsConfig": {"logLevel": "NORMAL"},
+                                }
+                            },
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            iam_path.write_text("[]", encoding="utf-8")
+            ma_path.write_text(
+                json.dumps(
+                    {
+                        "templates": [{"name": "t1"}],
+                        "floor_settings": [{"enableFloorSettingEnforcement": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            result = scan_gcp_project(
+                project_id="example-project",
+                mock_assets_path=str(assets_path),
+                mock_iam_path=str(iam_path),
+                mock_model_armor_path=str(ma_path),
+            )
+            log_findings = [
+                f
+                for f in result["findings"]
+                if f["rule_id"] == "GCP_CLOUD_ARMOR_VERBOSE_LOGGING"
+            ]
+            self.assertEqual(len(log_findings), 1)
+            self.assertEqual(log_findings[0]["severity"], "LOW")
+            self.assertIn("--log-level=NORMAL", log_findings[0]["remediation"])
+
 
 if __name__ == "__main__":
     unittest.main()

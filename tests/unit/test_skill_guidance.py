@@ -78,6 +78,19 @@ class TestSkillGuidance(unittest.TestCase):
         self.assertNotIn("timeout_sec", diff_example)
         self.assertIn("timeout_sec", pillar1)
 
+    def test_cloud_armor_defaults_to_normal_logging_not_verbose(self) -> None:
+        pillar1 = (REFS_DIR / "saif_pillar_1_foundations_iac.md").read_text(
+            encoding="utf-8"
+        )
+        pillar2 = (REFS_DIR / "saif_pillar_2_detection_logging.md").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("NORMAL", pillar1)
+        self.assertIn("VERBOSE", pillar1)
+        self.assertIn("NORMAL", pillar2)
+        self.assertIn("VERBOSE", pillar2)
+
 
 if __name__ == "__main__":
     unittest.main()
