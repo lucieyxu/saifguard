@@ -110,6 +110,86 @@ def _recommended_crs_422_rule(rule_name: str) -> str | None:
   return f"{category}-v422-stable"
 
 
+CLOUD_ARMOR_MATCHES_RE = re.compile(
+    r"""\.matches\(\s*(?P<raw>[rR])?(?P<quote>'|")(?P<pat>(?:\\.|(?!(?P=quote)).)*)(?P=quote)\s*\)"""
+)
+
+RE2_FLAG_GROUP_RE = re.compile(r"^[imsU]+(?:-[imsU]+)?[:)]|^-[imsU]+[:)]")
+
+
+def _unescape_hcl_and_cel_pattern(
+    raw_pat: str, is_cel_raw: bool, in_hcl_double_quote: bool
+) -> str:
+  """Unescape HCL and CEL string literal layers to obtain the RE2 regex pattern."""
+  pat = raw_pat
+  if in_hcl_double_quote:
+    pat = pat.replace('\\"', '"').replace("\\\\", "\\")
+  if not is_cel_raw:
+    pat = pat.replace("\\'", "'").replace("\\\\", "\\")
+  return pat
+
+
+def _find_cloud_armor_regex_issues(pattern: str) -> list[str]:
+  """Inspect an RE2 pattern for constructs rejected by Cloud Armor (capturing groups, lookarounds, backrefs)."""
+  issues: list[str] = []
+  in_char_class = False
+  i = 0
+  n = len(pattern)
+  while i < n:
+    ch = pattern[i]
+    if ch == "\\":
+      if not in_char_class and i + 1 < n and pattern[i + 1] in "123456789":
+        if "backreferences" not in issues:
+          issues.append("backreferences (\\1-\\9) are unsupported by RE2")
+      i += 2
+      continue
+    if in_char_class:
+      if ch == "]":
+        in_char_class = False
+      i += 1
+      continue
+    if ch == "[":
+      in_char_class = True
+      # Handle leading ']' or '^]' inside a character class as a literal.
+      if i + 1 < n and pattern[i + 1] == "^":
+        i += 1
+      if i + 1 < n and pattern[i + 1] == "]":
+        i += 1
+      i += 1
+      continue
+    if ch == "(":
+      if i + 1 < n and pattern[i + 1] == "?":
+        rest = pattern[i + 2 :]
+        if rest.startswith(":"):
+          i += 3
+          continue
+        if rest.startswith(("=", "!", "<=", "<!")):
+          msg = "lookaround assertions ((?=...), (?!...), (?<=...), (?<!...)) are unsupported by RE2"
+          if msg not in issues:
+            issues.append(msg)
+          i += 2
+          continue
+        if rest.startswith(("P<", "<")):
+          msg = "named capturing groups (?P<...>) are disallowed by Cloud Armor RE2"
+          if msg not in issues:
+            issues.append(msg)
+          i += 2
+          continue
+        if RE2_FLAG_GROUP_RE.match(rest):
+          i += 2
+          continue
+        msg = "unsupported group construct in Cloud Armor RE2"
+        if msg not in issues:
+          issues.append(msg)
+        i += 2
+        continue
+      msg = "capturing groups (...) are disallowed by Cloud Armor RE2 (use non-capturing (?:...))"
+      if msg not in issues:
+        issues.append(msg)
+    i += 1
+  return issues
+
+
 class SAIFScanner:
   """Scans repositories for SAIF and OWASP AI security violations."""
 
@@ -548,9 +628,17 @@ class SAIFScanner:
                   )
               )
 
-      # 2b. Cloud Armor Security Policy OWASP CRS & Priority Ordering Checks
+      # 2b. Cloud Armor Security Policy OWASP CRS, RE2 & Priority Checks
       if res_type in CLOUD_ARMOR_POLICY_RESOURCES:
         self._check_cloud_armor_outdated_crs(
+            file_path=file_path,
+            res_type=res_type,
+            res_name=res_name,
+            start_line=line_no,
+            block_lines=block_content,
+            all_lines=lines,
+        )
+        self._check_cloud_armor_re2_regex(
             file_path=file_path,
             res_type=res_type,
             res_name=res_name,
@@ -713,6 +801,59 @@ class SAIFScanner:
                     "Migrate to OWASP CRS 4.22 using"
                     f" `evaluatePreconfiguredWaf('{replacement}',"
                     " {'sensitivity': 2})`."
+                ),
+            )
+        )
+
+  def _check_cloud_armor_re2_regex(
+      self,
+      file_path: pathlib.Path,
+      res_type: str,
+      res_name: str,
+      start_line: int,
+      block_lines: list[str],
+      all_lines: list[str],
+  ) -> None:
+    """Flag capturing groups and unsupported RE2 constructs in Cloud Armor `.matches()` rules."""
+    for offset, raw_line in enumerate(block_lines):
+      stripped = raw_line.lstrip()
+      if stripped.startswith(("#", "//")):
+        continue
+      code_line = self._strip_hcl_comment(raw_line)
+      if ".matches(" not in code_line:
+        continue
+      cur_line = start_line + offset
+      in_hcl_dq = bool(re.search(r'\bexpression\s*=\s*"', code_line))
+      for match in CLOUD_ARMOR_MATCHES_RE.finditer(code_line):
+        pattern = _unescape_hcl_and_cel_pattern(
+            match.group("pat"),
+            is_cel_raw=bool(match.group("raw")),
+            in_hcl_double_quote=in_hcl_dq,
+        )
+        issues = _find_cloud_armor_regex_issues(pattern)
+        if not issues:
+          continue
+        if self.is_rule_suppressed(
+            "TF_CLOUD_ARMOR_INVALID_REGEX", file_path, cur_line, all_lines
+        ):
+          continue
+        self._record_finding(
+            Finding(
+                rule_id="TF_CLOUD_ARMOR_INVALID_REGEX",
+                severity="HIGH",
+                saif_pillar="Pillar 1: Strong Foundations",
+                owasp_category="LLM04: Model Denial of Service / WAF",
+                file_path=str(file_path.relative_to(self.root_dir)),
+                line_number=cur_line,
+                message=(
+                    f"Cloud Armor resource '{res_type}.{res_name}' has an"
+                    f" invalid RE2 `.matches()` expression: {'; '.join(issues)}."
+                ),
+                snippet=raw_line.strip(),
+                remediation=(
+                    "Replace capturing groups `(...)` with non-capturing groups"
+                    " `(?:...)` and remove lookarounds/backreferences so Cloud"
+                    " Armor accepts the RE2 regex on apply."
                 ),
             )
         )

@@ -15,6 +15,7 @@ Infrastructure supporting AI workloads must uphold the same baseline enterprise 
     1. **Explicit IP/CIDR/geo/threat-intel deny rules (`100–999`)** first, so unauthorized sources are dropped before L7 WAF evaluation or preview logging.
     2. **Preconfigured OWASP CRS 4.22 WAF and L7 CEL deny rules (`1000–4999`)** next; place `preview = true` rules *after* enforced IP/geo deny rules so load balancer logs do not record preview matches on already-blocked traffic.
     3. **Rate-limiting (`throttle` / `rate_based_ban`) rules (`5000+`, near the bottom)** last, just above a default-allow (`2147483647`) rule. Because `conform_action = "allow"` is the only supported conform action, placing a broad rate-limiting rule ahead of WAF/deny rules (or using `src_ip_ranges = ["*"]` inside a default-deny policy) **short-circuits** evaluation and bypasses all lower-priority deny and WAF rules.
+  * **Cloud Armor RE2 Regex Constraints**: Custom CEL `.matches()` rules use RE2 with capturing groups explicitly rejected by the Cloud Armor API (`HTTP 400: Capture Groups are not allowed`). Always use **non-capturing groups `(?:...)`** (never `(...)` or `(?P<...>)`), never use lookarounds (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`) or backreferences (`\1`), and omit JavaScript `/` delimiters.
 * **Remediation**:
 ```hcl
 # Global External ALB policy

@@ -369,6 +369,98 @@ class TestSAIFScanner(unittest.TestCase):
                 by_snippet,
             )
 
+    def test_terraform_cloud_armor_re2_capturing_groups_flagged(self):
+        with tempfile.TemporaryDirectory(prefix="saif_ca_re2_") as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "re2.tf").write_text(
+                textwrap.dedent("""\
+                    resource "google_compute_security_policy" "regex_checks" {
+                      name = "regex-checks"
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1000
+                        match {
+                          expr {
+                            expression = "request.path.matches('^/(admin|internal)/secret')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1010
+                        match {
+                          expr {
+                            expression = "request.path.matches('^/(?P<env>dev|staging)/debug')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1020
+                        match {
+                          expr {
+                            expression = "request.path.matches('^/api/(?!health)')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1030
+                        match {
+                          expr {
+                            expression = "request.path.matches('^/(?:admin|internal)/secret')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1040
+                        match {
+                          expr {
+                            expression = "request.headers['host'].matches('(?i:(?:sub\\\\.)?example\\\\.com)')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1050
+                        match {
+                          expr {
+                            expression = "request.path.matches('^/items/[()a-z]+$')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1060
+                        match {
+                          expr {
+                            expression = "request.path.matches('^/literal/\\\\(ok\\\\)$')"
+                          }
+                        }
+                      }
+                    }
+                """),
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            findings = scanner.scan()
+            re2_findings = [
+                f for f in findings if f.rule_id == "TF_CLOUD_ARMOR_INVALID_REGEX"
+            ]
+            self.assertEqual(len(re2_findings), 3)
+            combined = "\n".join(f.message + " " + f.remediation for f in re2_findings)
+            self.assertIn("(?:...)", combined)
+            self.assertIn("capturing", combined.lower())
+            self.assertIn("lookaround", combined.lower())
+
     def test_terraform_iam_overprivileged(self):
         tf_file = self.fixtures_dir / "terraform" / "iam_editor_binding.tf"
         scanner = SAIFScanner(self.fixtures_dir)

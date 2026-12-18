@@ -56,6 +56,14 @@ class TestSkillGuidance(unittest.TestCase):
         rl_idx = pillar1.index('action   = "rate_based_ban"')
         self.assertLess(waf_idx, rl_idx)
 
+    def test_cloud_armor_documents_re2_non_capturing_groups(self) -> None:
+        pillar1 = (REFS_DIR / "saif_pillar_1_foundations_iac.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("RE2", pillar1)
+        self.assertIn("(?:...)", pillar1)
+        self.assertIn("capturing", pillar1.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
