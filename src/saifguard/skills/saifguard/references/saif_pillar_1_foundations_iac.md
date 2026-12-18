@@ -6,13 +6,14 @@ Infrastructure supporting AI workloads must uphold the same baseline enterprise 
 ---
 
 ## 1. Cloud Armor WAF on AI Endpoints
-* **Threat**: Direct Denial of Service (DDoS), volumetric prompt abuse, HTTP request smuggling targeting model inference APIs.
+* **Threat**: Direct Denial of Service (DDoS), volumetric prompt abuse, HTTP request smuggling targeting model inference APIs and internal API gateways.
 * **Audit Checklist**:
-  * Check `google_compute_backend_service` in Terraform for `security_policy`.
-  * Ensure external HTTPS Application Load Balancers have attached Cloud Armor policies with rate limiting and preconfigured OWASP CRS 4.22 WAF rules.
+  * Check both `google_compute_backend_service` (global external ALB) and `google_compute_region_backend_service` (regional external `EXTERNAL_MANAGED` and **regional internal Application Load Balancer** `INTERNAL_MANAGED`) for `security_policy`.
+  * Regional Internal Application Load Balancers (`INTERNAL_MANAGED`) support Cloud Armor L7 WAF (`evaluatePreconfiguredWaf`, CEL custom rules, IP/CIDR filtering, and rate limiting) via `google_compute_region_security_policy` (`type = "CLOUD_ARMOR"`) and `google_compute_region_security_policy_rule` in the same region. Note regional policy limits: geo/ASN matching, reCAPTCHA, Adaptive Protection, Threat Intelligence, Address Groups, and native SCC integration are global-only. (L4 passthrough `INTERNAL` NLBs do not support backend WAF policies.)
   * Require **OWASP ModSecurity CRS 4.22** via `evaluatePreconfiguredWaf('<rule>-v422-stable', {'sensitivity': 2})` (e.g., `sqli-v422-stable`, `xss-v422-stable`, `lfi-v422-stable`, `rfi-v422-stable`, `rce-v422-stable`, `methodenforcement-v422-stable`, `scannerdetection-v422-stable`, `protocolattack-v422-stable`, `php-v422-stable`, `sessionfixation-v422-stable`, `java-v422-stable`, `generic-v422-stable`). Avoid legacy CRS 3.0/3.3 (`-v30-*`, `-v33-*`, `evaluatePreconfiguredExpr`); Node.js rules use `generic-v422-stable` in CRS 4.22.
 * **Remediation**:
 ```hcl
+# Global External ALB policy
 resource "google_compute_security_policy" "ai_armor_policy" {
   name = "ai-endpoint-protection"
 
@@ -50,6 +51,33 @@ resource "google_compute_security_policy" "ai_armor_policy" {
 resource "google_compute_backend_service" "model_service" {
   name            = "vertex-model-backend"
   security_policy = google_compute_security_policy.ai_armor_policy.id
+}
+
+# Regional Internal ALB (`INTERNAL_MANAGED`) L7 WAF policy
+resource "google_compute_region_security_policy" "internal_alb_waf" {
+  name   = "internal-alb-waf-policy"
+  region = var.region
+  type   = "CLOUD_ARMOR"
+}
+
+resource "google_compute_region_security_policy_rule" "internal_sqli_xss" {
+  region          = var.region
+  security_policy = google_compute_region_security_policy.internal_alb_waf.name
+  priority        = 1000
+  action          = "deny(403)"
+  match {
+    expr {
+      expression = "evaluatePreconfiguredWaf('sqli-v422-stable', {'sensitivity': 2}) || evaluatePreconfiguredWaf('xss-v422-stable', {'sensitivity': 2})"
+    }
+  }
+  description = "OWASP CRS 4.22 protection for internal ALB"
+}
+
+resource "google_compute_region_backend_service" "internal_api" {
+  name                  = "internal-api-backend"
+  region                = var.region
+  load_balancing_scheme = "INTERNAL_MANAGED"
+  security_policy       = google_compute_region_security_policy.internal_alb_waf.id
 }
 ```
 

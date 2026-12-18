@@ -378,6 +378,88 @@ class TestGCPProjectScanner(unittest.TestCase):
             self.assertIn("rce-v422-stable", regional_f["remediation"])
             self.assertIn("--region=me-central2", regional_f["remediation"])
 
+    def test_gcp_scan_flags_internal_alb_without_cloud_armor_using_regional_cmd(
+        self,
+    ):
+        with tempfile.TemporaryDirectory(prefix="saif_gcp_ilb_") as tmp:
+            tmp_dir = Path(tmp)
+            assets_path = tmp_dir / "assets.json"
+            iam_path = tmp_dir / "iam.json"
+            ma_path = tmp_dir / "ma.json"
+            assets_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "assetType": "compute.googleapis.com/BackendService",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/me-central2/backendServices/apigee-ilb-backend",
+                            "location": "me-central2",
+                            "resource": {
+                                "data": {
+                                    "name": "apigee-ilb-backend",
+                                    "loadBalancingScheme": "INTERNAL_MANAGED",
+                                    "protocol": "HTTPS",
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "compute.googleapis.com/BackendService",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/me-central2/backendServices/l4-passthrough-nlb",
+                            "location": "me-central2",
+                            "resource": {
+                                "data": {
+                                    "name": "l4-passthrough-nlb",
+                                    "loadBalancingScheme": "INTERNAL",
+                                    "protocol": "TCP",
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "compute.googleapis.com/BackendService",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/me-central2/backendServices/protected-ilb",
+                            "location": "me-central2",
+                            "resource": {
+                                "data": {
+                                    "name": "protected-ilb",
+                                    "loadBalancingScheme": "INTERNAL_MANAGED",
+                                    "protocol": "HTTPS",
+                                    "securityPolicy": "projects/example-project/regions/me-central2/securityPolicies/internal-waf",
+                                }
+                            },
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            iam_path.write_text("[]", encoding="utf-8")
+            ma_path.write_text(
+                json.dumps(
+                    {
+                        "templates": [{"name": "t1"}],
+                        "floor_settings": [{"enableFloorSettingEnforcement": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            result = scan_gcp_project(
+                project_id="example-project",
+                mock_assets_path=str(assets_path),
+                mock_iam_path=str(iam_path),
+                mock_model_armor_path=str(ma_path),
+            )
+            armor_findings = [
+                f
+                for f in result["findings"]
+                if f["rule_id"] == "GCP_CLOUD_ARMOR_MISSING"
+            ]
+            self.assertEqual(len(armor_findings), 1)
+            finding = armor_findings[0]
+            self.assertEqual(finding["severity"], "HIGH")
+            self.assertIn("apigee-ilb-backend", finding["location"])
+            self.assertIn("--region=me-central2", finding["remediation"])
+            self.assertIn("--type=CLOUD_ARMOR", finding["remediation"])
+            self.assertNotIn("--global", finding["remediation"])
+
 
 if __name__ == "__main__":
     unittest.main()

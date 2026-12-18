@@ -695,35 +695,54 @@ class GCPProjectScanner:
       if "aiplatform.googleapis.com" in asset_type:
         has_vertex_or_ai = True
 
-      # Rule 1: GCP_CLOUD_ARMOR_MISSING on BackendServices
+      # Rule 1: GCP_CLOUD_ARMOR_MISSING on External & Internal Managed ALBs
       if asset_type == "compute.googleapis.com/BackendService":
-        load_balancing_scheme = inner.get("loadBalancingScheme", "EXTERNAL")
+        load_balancing_scheme = str(
+            inner.get("loadBalancingScheme", "EXTERNAL")
+        ).upper()
         sec_policy = inner.get("securityPolicy", "")
-        if "EXTERNAL" in load_balancing_scheme and not sec_policy:
+        is_external = "EXTERNAL" in load_balancing_scheme
+        is_internal_alb = load_balancing_scheme == "INTERNAL_MANAGED"
+        if (is_external or is_internal_alb) and not sec_policy:
           alerts.append("GCP_CLOUD_ARMOR_MISSING")
+          region = _extract_compute_region(res_name, location)
+          scope_flag = f"--region={region}" if region else "--global"
+          create_flags = (
+              f"--region={region} --type=CLOUD_ARMOR" if region else ""
+          )
+          create_cmd = (
+              "gcloud compute security-policies create saifguard-waf-policy"
+              f"{' ' + create_flags if create_flags else ''}"
+              f" --project={self.project_id}"
+          )
+          exposure_label = (
+              "External Load Balancer Backend"
+              if is_external
+              else "Internal Application Load Balancer Backend"
+          )
+          exposure_desc = (
+              "is exposed externally"
+              if is_external
+              else "serves internal Layer 7 application traffic"
+          )
           self.findings.append(
               SAIFFinding(
                   rule_id="GCP_CLOUD_ARMOR_MISSING",
-                  severity="CRITICAL",
+                  severity="CRITICAL" if is_external else "HIGH",
                   saif_pillar="Pillar 1: Strong Foundations",
                   owasp_category="LLM04: Model Denial of Service / WAF",
                   category="Network & WAF",
-                  title=(
-                      "External Load Balancer Backend Missing Cloud Armor"
-                      " Security Policy"
-                  ),
+                  title=f"{exposure_label} Missing Cloud Armor Security Policy",
                   description=(
-                      f"Backend service '{res_name}' is exposed externally"
+                      f"Backend service '{res_name}' {exposure_desc}"
                       f" ({load_balancing_scheme}) without an attached Cloud"
                       " Armor WAF security policy."
                   ),
                   remediation=(
                       "Create and attach a Cloud Armor security"
-                      " policy:\n```bash\ngcloud compute security-policies"
-                      " create saifguard-waf-policy"
-                      f" --project={self.project_id}\ngcloud compute"
+                      f" policy:\n```bash\n{create_cmd}\ngcloud compute"
                       f" backend-services update {res_name.split('/')[-1]}"
-                      " --security-policy=saifguard-waf-policy --global"
+                      f" --security-policy=saifguard-waf-policy {scope_flag}"
                       f" --project={self.project_id}\n```"
                   ),
                   location=res_name,

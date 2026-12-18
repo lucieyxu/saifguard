@@ -121,6 +121,70 @@ class TestSAIFScanner(unittest.TestCase):
             self.assertIn("generic-v422-stable", combined_msgs)
             self.assertNotIn("sourceiplist-fastly", combined_msgs)
 
+    def test_terraform_regional_internal_alb_cloud_armor_checked(self):
+        with tempfile.TemporaryDirectory(prefix="saif_ilb_waf_") as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "ilb.tf").write_text(
+                textwrap.dedent("""\
+                    resource "google_compute_region_backend_service" "apigee_internal_alb" {
+                      name                  = "apigee-internal-alb"
+                      region                = "me-central2"
+                      load_balancing_scheme = "INTERNAL_MANAGED"
+                      protocol              = "HTTPS"
+                    }
+
+                    resource "google_compute_region_backend_service" "regional_external_alb" {
+                      name                  = "regional-external-alb"
+                      region                = "me-central2"
+                      load_balancing_scheme = "EXTERNAL_MANAGED"
+                      protocol              = "HTTPS"
+                    }
+
+                    resource "google_compute_region_backend_service" "protected_internal_alb" {
+                      name                  = "protected-internal-alb"
+                      region                = "me-central2"
+                      load_balancing_scheme = "INTERNAL_MANAGED"
+                      protocol              = "HTTPS"
+                      security_policy       = google_compute_region_security_policy.internal_waf.id
+                    }
+
+                    resource "google_compute_region_backend_service" "l4_internal_nlb" {
+                      name                  = "l4-internal-nlb"
+                      region                = "me-central2"
+                      load_balancing_scheme = "INTERNAL"
+                      protocol              = "TCP"
+                    }
+                """),
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            findings = scanner.scan()
+            armor_findings = [
+                f for f in findings if f.rule_id == "TF_CLOUD_ARMOR_MISSING"
+            ]
+            self.assertEqual(len(armor_findings), 2)
+            flagged_snippets = {f.snippet for f in armor_findings}
+            self.assertIn(
+                'resource "google_compute_region_backend_service" "apigee_internal_alb"',
+                flagged_snippets,
+            )
+            self.assertIn(
+                'resource "google_compute_region_backend_service" "regional_external_alb"',
+                flagged_snippets,
+            )
+            self.assertNotIn(
+                'resource "google_compute_region_backend_service" "protected_internal_alb"',
+                flagged_snippets,
+            )
+            self.assertNotIn(
+                'resource "google_compute_region_backend_service" "l4_internal_nlb"',
+                flagged_snippets,
+            )
+            for finding in armor_findings:
+                self.assertIn(
+                    "google_compute_region_security_policy", finding.remediation
+                )
+
     def test_terraform_iam_overprivileged(self):
         tf_file = self.fixtures_dir / "terraform" / "iam_editor_binding.tf"
         scanner = SAIFScanner(self.fixtures_dir)

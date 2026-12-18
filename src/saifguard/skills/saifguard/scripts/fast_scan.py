@@ -491,34 +491,61 @@ class SAIFScanner:
                 )
             )
 
-      # 2. Cloud Armor WAF Checks
-      if res_type == "google_compute_backend_service":
-        verdict, detail = self._resolve_tf_attribute(
-            block_str, ("security_policy",), tf_vars
-        )
-        if verdict == "VIOLATION":
-          if not self.is_rule_suppressed(
-              "TF_CLOUD_ARMOR_MISSING", file_path, line_no, lines
-          ):
-            self._record_finding(
-                Finding(
-                    rule_id="TF_CLOUD_ARMOR_MISSING",
-                    severity="HIGH",
-                    saif_pillar="Pillar 1: Strong Foundations",
-                    owasp_category="LLM05: Improper Output Handling",
-                    file_path=str(file_path.relative_to(self.root_dir)),
-                    line_number=line_no,
-                    message=(
-                        f"Backend service '{res_name}' has no Cloud Armor"
-                        f" 'security_policy' attached. {detail}"
-                    ),
-                    snippet=f'resource "{res_type}" "{res_name}"',
-                    remediation=(
-                        "Attach a Cloud Armor security policy: `security_policy"
-                        " = google_compute_security_policy.policy.id`."
-                    ),
-                )
-            )
+      # 2. Cloud Armor WAF Checks (Global & Regional External/Internal ALBs)
+      if res_type in (
+          "google_compute_backend_service",
+          "google_compute_region_backend_service",
+      ):
+        is_regional = res_type == "google_compute_region_backend_service"
+        requires_waf = True
+        scheme_label = "EXTERNAL"
+        if is_regional:
+          scheme_verdict, scheme_val = self._resolve_tf_attribute(
+              block_str, ("load_balancing_scheme",), tf_vars
+          )
+          normalized_scheme = (
+              scheme_val.upper() if scheme_verdict == "PASS" else "INTERNAL"
+          )
+          scheme_label = normalized_scheme
+          # Cloud Armor regional backend policies apply to L7 ALBs
+          # (INTERNAL_MANAGED, EXTERNAL_MANAGED), not L4 passthrough INTERNAL NLBs.
+          requires_waf = normalized_scheme in (
+              "INTERNAL_MANAGED",
+              "EXTERNAL_MANAGED",
+          )
+        if requires_waf:
+          verdict, detail = self._resolve_tf_attribute(
+              block_str, ("security_policy",), tf_vars
+          )
+          if verdict == "VIOLATION":
+            if not self.is_rule_suppressed(
+                "TF_CLOUD_ARMOR_MISSING", file_path, line_no, lines
+            ):
+              policy_ref = (
+                  "google_compute_region_security_policy.policy.id"
+                  if is_regional
+                  else "google_compute_security_policy.policy.id"
+              )
+              self._record_finding(
+                  Finding(
+                      rule_id="TF_CLOUD_ARMOR_MISSING",
+                      severity="HIGH",
+                      saif_pillar="Pillar 1: Strong Foundations",
+                      owasp_category="LLM05: Improper Output Handling",
+                      file_path=str(file_path.relative_to(self.root_dir)),
+                      line_number=line_no,
+                      message=(
+                          f"Backend service '{res_name}' ({scheme_label}) has"
+                          f" no Cloud Armor 'security_policy' attached."
+                          f" {detail}"
+                      ),
+                      snippet=f'resource "{res_type}" "{res_name}"',
+                      remediation=(
+                          "Attach a Cloud Armor security policy:"
+                          f" `security_policy = {policy_ref}`."
+                      ),
+                  )
+              )
 
       # 2b. Cloud Armor Security Policy OWASP CRS Version Check
       if res_type in CLOUD_ARMOR_POLICY_RESOURCES:

@@ -26,6 +26,20 @@ class TestSkillGuidance(unittest.TestCase):
         self.assertNotIn("sqli-v30-stable", pillar1)
         self.assertIn("v422-stable", gcp_ref)
 
+    def test_cloud_armor_covers_internal_application_load_balancers(
+        self,
+    ) -> None:
+        pillar1 = (REFS_DIR / "saif_pillar_1_foundations_iac.md").read_text(
+            encoding="utf-8"
+        )
+        gcp_ref = (REFS_DIR / "saif_gcp_live_audit.md").read_text(encoding="utf-8")
+
+        self.assertIn("INTERNAL_MANAGED", pillar1)
+        self.assertIn("google_compute_region_backend_service", pillar1)
+        self.assertIn("google_compute_region_security_policy", pillar1)
+        self.assertIn("INTERNAL_MANAGED", gcp_ref)
+        self.assertIn("region", gcp_ref.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
