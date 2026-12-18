@@ -80,4 +80,5 @@ Combine all deterministic alerts from Step 1 (mandatory ground-truth findings) w
    - [ ] Findings MUST be ordered strictly by severity (`🔴 Critical` -> `🟠 High` -> `🟡 Medium` -> `🟢 Low`).
    - [ ] Every finding MUST include a clickable `[file.py:L10-L20](file:///...)` link OR a clickable Google Cloud Console URL (`https://console.cloud.google.com/...`).
    - [ ] All `gcloud` remediation commands MUST be strictly **General Availability (GA)** (zero `gcloud alpha` or `gcloud beta` commands).
+   - [ ] All Terraform and code remediation diffs MUST be minimal and surgical: modify ONLY attributes required by the security finding, and NEVER invent or alter unrelated resource defaults (e.g., load balancer `timeout_sec`, `connection_draining_timeout_sec`, or `session_affinity`).
    - [ ] Verify that `SAIF_AUDIT_REPORT.md` is written to disk and matches the template.

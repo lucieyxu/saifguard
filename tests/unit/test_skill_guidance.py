@@ -64,6 +64,20 @@ class TestSkillGuidance(unittest.TestCase):
         self.assertIn("(?:...)", pillar1)
         self.assertIn("capturing", pillar1.lower())
 
+    def test_remediations_enforce_minimal_surgical_diffs(self) -> None:
+        skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        diff_example = (EXAMPLES_DIR / "remediation_diff_example.md").read_text(
+            encoding="utf-8"
+        )
+        pillar1 = (REFS_DIR / "saif_pillar_1_foundations_iac.md").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("timeout_sec", skill_md)
+        self.assertIn("unrelated", skill_md.lower())
+        self.assertNotIn("timeout_sec", diff_example)
+        self.assertIn("timeout_sec", pillar1)
+
 
 if __name__ == "__main__":
     unittest.main()
