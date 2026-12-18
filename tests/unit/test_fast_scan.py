@@ -1,13 +1,15 @@
-import os
+import json
 import sys
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
-# Add scripts directory to path
 SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "src" / "saifguard" / "skills" / "saifguard" / "scripts"
-sys.path.insert(0, str(SCRIPTS_DIR))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
-from fast_scan import SAIFScanner
+from fast_scan import SAIFScanner, select_context_files
 
 
 class TestSAIFScanner(unittest.TestCase):
@@ -29,12 +31,227 @@ class TestSAIFScanner(unittest.TestCase):
         rule_ids = [f.rule_id for f in scanner.findings]
         self.assertIn("TF_CLOUD_ARMOR_MISSING", rule_ids)
 
+    def test_terraform_cloud_armor_outdated_crs_flagged(self):
+        with tempfile.TemporaryDirectory(prefix="saif_ca_crs_") as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "waf.tf").write_text(
+                textwrap.dedent("""\
+                    resource "google_compute_security_policy" "legacy_waf" {
+                      name = "legacy-waf"
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1000
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('sqli-v33-stable', {'sensitivity': 2})"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1010
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredExpr('xss-stable')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1020
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('rce-v30-stable')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1030
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('sqli-v422-stable', {'sensitivity': 2})"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "allow"
+                        priority = 1040
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('sourceiplist-fastly')"
+                          }
+                        }
+                      }
+                    }
+
+                    resource "google_compute_region_security_policy_rule" "regional_legacy" {
+                      region          = "me-central2"
+                      security_policy = "internal-waf"
+                      priority        = 1000
+                      action          = "deny(403)"
+                      match {
+                        expr {
+                          expression = "evaluatePreconfiguredWaf('nodejs-v33-stable')"
+                        }
+                      }
+                    }
+                """),
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            findings = scanner.scan()
+            crs_findings = [
+                f for f in findings if f.rule_id == "TF_CLOUD_ARMOR_OUTDATED_CRS"
+            ]
+            self.assertEqual(len(crs_findings), 4)
+            combined_msgs = "\n".join(
+                f.message + " " + f.remediation for f in crs_findings
+            )
+            self.assertIn("sqli-v33-stable", combined_msgs)
+            self.assertIn("xss-stable", combined_msgs)
+            self.assertIn("rce-v30-stable", combined_msgs)
+            self.assertIn("nodejs-v33-stable", combined_msgs)
+            self.assertIn("v422-stable", combined_msgs)
+            self.assertIn("generic-v422-stable", combined_msgs)
+            self.assertNotIn("sourceiplist-fastly", combined_msgs)
+
     def test_terraform_iam_overprivileged(self):
         tf_file = self.fixtures_dir / "terraform" / "iam_editor_binding.tf"
         scanner = SAIFScanner(self.fixtures_dir)
         scanner.scan_terraform(tf_file)
         rule_ids = [f.rule_id for f in scanner.findings]
         self.assertIn("TF_IAM_OVERPRIVILEGED", rule_ids)
+
+    def test_terraform_iam_public_binding_and_multiline_list(self):
+        with tempfile.TemporaryDirectory(prefix="saif_iam_pub_") as tmp_dir:
+            root = Path(tmp_dir)
+            tf_single = root / "single.tf"
+            tf_single.write_text(
+                textwrap.dedent("""\
+                    resource "google_storage_bucket_iam_binding" "pub" {
+                      bucket  = "example-data-bucket"
+                      role    = "roles/storage.objectViewer"
+                      members = ["allUsers"]
+                    }
+                """),
+                encoding="utf-8",
+            )
+            tf_multi = root / "multi.tf"
+            tf_multi.write_text(
+                textwrap.dedent("""\
+                    resource "google_storage_bucket_iam_binding" "pub2" {
+                      bucket = "example-data-bucket"
+                      role   = "roles/storage.objectViewer"
+                      members = [
+                        "allAuthenticatedUsers",
+                      ]
+                    }
+                """),
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            findings = scanner.scan()
+            pub_findings = [f for f in findings if f.rule_id == "TF_IAM_PUBLIC_ACCESS"]
+            self.assertEqual(len(pub_findings), 2)
+
+    def test_terraform_comments_and_false_var_not_bypassed(self):
+        with tempfile.TemporaryDirectory(prefix="saif_tf_comments_") as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "terraform.tfvars").write_text(
+                "kms_null = null # todo configure key\nkms_false = false\n",
+                encoding="utf-8",
+            )
+            (root / "main.tf").write_text(
+                textwrap.dedent("""\
+                    # Do not grant "allAuthenticatedUsers" in production.
+                    resource "google_storage_bucket" "commented_cmek" {
+                      name = "example-bucket-commented"
+                      # default_kms_key_name = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+                    }
+
+                    resource "google_storage_bucket" "tfvars_null" {
+                      name = "example-bucket-tfvars-null"
+                      encryption {
+                        default_kms_key_name = var.kms_null
+                      }
+                    }
+
+                    resource "google_storage_bucket" "tfvars_false" {
+                      name = "example-bucket-tfvars-false"
+                      encryption {
+                        default_kms_key_name = var.kms_false
+                      }
+                    }
+                """),
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            findings = scanner.scan()
+            rule_ids = [f.rule_id for f in findings]
+            snippets = [f.snippet for f in findings]
+            self.assertNotIn("TF_IAM_PUBLIC_ACCESS", rule_ids)
+            self.assertIn('resource "google_storage_bucket" "commented_cmek"', snippets)
+            self.assertIn('resource "google_storage_bucket" "tfvars_null"', snippets)
+            self.assertIn('resource "google_storage_bucket" "tfvars_false"', snippets)
+
+    def test_scan_tf_plan_handles_sql_and_bigquery_cmek(self):
+        with tempfile.TemporaryDirectory(prefix="saif_tf_plan_") as tmp_dir:
+            root = Path(tmp_dir)
+            plan_path = root / "plan.json"
+            plan_path.write_text(
+                json.dumps(
+                    {
+                        "planned_values": {
+                            "root_module": {
+                                "resources": [
+                                    {
+                                        "type": "google_sql_database_instance",
+                                        "name": "sql_encrypted",
+                                        "address": "google_sql_database_instance.sql_encrypted",
+                                        "values": {
+                                            "encryption_key_name": "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+                                        },
+                                    },
+                                    {
+                                        "type": "google_bigquery_dataset",
+                                        "name": "bq_encrypted",
+                                        "address": "google_bigquery_dataset.bq_encrypted",
+                                        "values": {
+                                            "default_encryption_configuration": [
+                                                {
+                                                    "kms_key_name": "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+                                                }
+                                            ]
+                                        },
+                                    },
+                                    {
+                                        "type": "google_bigquery_dataset",
+                                        "name": "bq_unencrypted",
+                                        "address": "google_bigquery_dataset.bq_unencrypted",
+                                        "values": {},
+                                    },
+                                ]
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            findings = scanner.scan_tf_plan(plan_path)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(
+                findings[0].snippet, "google_bigquery_dataset.bq_unencrypted"
+            )
+            self.assertTrue(
+                findings[0].url.startswith(f"file://{plan_path.resolve()}#L1")
+            )
 
     def test_python_unfiltered_vector_search(self):
         py_file = self.fixtures_dir / "python" / "unfiltered_vector_search.py"
@@ -50,6 +267,25 @@ class TestSAIFScanner(unittest.TestCase):
         rule_ids = [f.rule_id for f in scanner.findings]
         self.assertIn("PY_AGENT_EXCESSIVE_AGENCY", rule_ids)
 
+    def test_python_async_agent_tool_kwonly_untyped(self):
+        with tempfile.TemporaryDirectory(prefix="saif_async_tool_") as tmp_dir:
+            root = Path(tmp_dir)
+            py_file = root / "async_tools.py"
+            py_file.write_text(
+                textwrap.dedent("""\
+                    from google.adk.tools import tool
+
+                    @tool
+                    async def delete_records(table: str, *, confirm):
+                        return await db.drop(table, confirm)
+                """),
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            scanner.scan_python(py_file)
+            rule_ids = [f.rule_id for f in scanner.findings]
+            self.assertIn("PY_AGENT_EXCESSIVE_AGENCY", rule_ids)
+
     def test_python_infinite_agent_loop(self):
         py_file = self.fixtures_dir / "python" / "infinite_agent_loop.py"
         scanner = SAIFScanner(self.fixtures_dir)
@@ -64,12 +300,22 @@ class TestSAIFScanner(unittest.TestCase):
         rule_ids = [f.rule_id for f in scanner.findings]
         self.assertIn("PY_UNSAFE_DESERIALIZATION", rule_ids)
 
-    def test_python_hardcoded_gemini_key(self):
-        py_file = self.fixtures_dir / "python" / "hardcoded_gemini_key.py"
-        scanner = SAIFScanner(self.fixtures_dir)
-        scanner.scan_python(py_file)
-        rule_ids = [f.rule_id for f in scanner.findings]
-        self.assertIn("SECRET_HARDCODED_API_KEY", rule_ids)
+    def test_python_hardcoded_gemini_key_and_raw_env_redacted(self):
+        # Assemble synthetic key at runtime so static secret scanners do not flag the repo fixture.
+        synthetic_key = "AIza" + "Sy" + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q"
+        with tempfile.TemporaryDirectory(prefix="saif_secret_test_") as tmp_dir:
+            py_file = Path(tmp_dir) / "hardcoded_gemini_key.py"
+            py_file.write_text(
+                f'import os\nos.environ["GEMINI_API_KEY"] = "{synthetic_key}"\n',
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(Path(tmp_dir))
+            scanner.scan_python(py_file)
+            rule_ids = {f.rule_id for f in scanner.findings}
+            self.assertIn("SECRET_HARDCODED_API_KEY", rule_ids)
+            self.assertIn("SECRET_RAW_API_KEY_ENV", rule_ids)
+            for finding in scanner.findings:
+                self.assertNotIn(synthetic_key, finding.snippet)
 
     def test_dockerfile_root_user(self):
         df_file = self.fixtures_dir / "docker" / "Dockerfile.root_user"
@@ -85,12 +331,92 @@ class TestSAIFScanner(unittest.TestCase):
         rule_ids = [f.rule_id for f in scanner.findings]
         self.assertIn("DOCKER_UNPINNED_TAG", rule_ids)
 
+    def test_dockerfile_edge_cases_platform_multistage_and_root_switchback(self):
+        cases = [
+            (
+                "user_zero_colon_zero",
+                'FROM python:3.11-slim\nUSER 0:0\nCMD ["python"]\n',
+                "DOCKER_ROOT_EXECUTION",
+            ),
+            (
+                "switch_back_to_root",
+                "FROM python:3.11-slim\nUSER appuser\nUSER root\n",
+                "DOCKER_ROOT_EXECUTION",
+            ),
+            (
+                "multistage_resets_user",
+                "FROM python:3.11-slim AS builder\nUSER appuser\nFROM python:3.11-slim\n",
+                "DOCKER_ROOT_EXECUTION",
+            ),
+            (
+                "platform_flag_unpinned",
+                "FROM --platform=linux/amd64 python:latest\nUSER appuser\n",
+                "DOCKER_UNPINNED_TAG",
+            ),
+        ]
+        for name, content, expected_rule in cases:
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory(prefix="saif_df_") as tmp_dir:
+                    root = Path(tmp_dir)
+                    df_file = root / "Dockerfile"
+                    df_file.write_text(content, encoding="utf-8")
+                    scanner = SAIFScanner(root)
+                    scanner.scan_dockerfile(df_file)
+                    self.assertIn(expected_rule, [f.rule_id for f in scanner.findings])
+
+        with tempfile.TemporaryDirectory(prefix="saif_df_ok_") as tmp_dir:
+            root = Path(tmp_dir)
+            df_file = root / "Dockerfile"
+            df_file.write_text(
+                "FROM --platform=linux/amd64 python:3.11-slim@sha256:abcdef123456\n"
+                "USER appuser:appgroup\n"
+                'CMD ["python", "app.py"]\n',
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            scanner.scan_dockerfile(df_file)
+            self.assertEqual(scanner.findings, [])
+
+    def test_finding_url_resolves_against_root_dir(self):
+        with tempfile.TemporaryDirectory(prefix="saif_url_") as tmp_dir:
+            root = Path(tmp_dir)
+            sub = root / "infra"
+            sub.mkdir()
+            target = sub / "storage.tf"
+            target.write_text(
+                'resource "google_storage_bucket" "b" {\n  name = "ex"\n}\n',
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            findings = scanner.scan()
+            self.assertTrue(findings)
+            self.assertTrue(findings[0].url.startswith(f"file://{target.resolve()}#L"))
+
+    def test_symlink_outside_root_is_ignored(self):
+        with (
+            tempfile.TemporaryDirectory(prefix="saif_outside_") as out_tmp,
+            tempfile.TemporaryDirectory(prefix="saif_repo_") as repo_tmp,
+        ):
+            secret_file = Path(out_tmp) / "external.tf"
+            secret_file.write_text(
+                'resource "google_storage_bucket" "ext" {\n  name = "ext"\n}\n',
+                encoding="utf-8",
+            )
+            repo_dir = Path(repo_tmp)
+            (repo_dir / "linked.tf").symlink_to(secret_file)
+
+            scanner = SAIFScanner(repo_dir)
+            self.assertEqual(scanner.scan(), [])
+
+            ctx = select_context_files(repo_dir)
+            tier1_paths = [entry["path"] for entry in ctx["tier1_files"]]
+            self.assertNotIn("linked.tf", tier1_paths)
+
     def test_inline_suppression(self):
         py_file = self.fixtures_dir / "python" / "suppressed_fixture.py"
         scanner = SAIFScanner(self.fixtures_dir)
         scanner.scan_python(py_file)
         rule_ids = [f.rule_id for f in scanner.findings]
-        # Should be suppressed by inline comment
         self.assertNotIn("PY_UNSAFE_DESERIALIZATION", rule_ids)
 
 

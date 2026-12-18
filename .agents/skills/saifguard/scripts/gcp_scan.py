@@ -111,6 +111,38 @@ STRIP_METADATA_KEYS = {
     "kind",
 }
 
+CLOUD_ARMOR_PRECONFIGURED_RE = re.compile(
+    r"""(?P<fn>evaluatePreconfigured(?:Waf|Expr))\(\s*['"](?P<rule>[^'"]+)['"]"""
+)
+
+OWASP_CRS_OUTDATED_RULE_RE = re.compile(
+    r"^(?P<category>sqli|xss|lfi|rfi|rce|methodenforcement|scannerdetection|"
+    r"protocolattack|php|sessionfixation|java|nodejs|generic)"
+    r"-(?:v30|v33)?-?(?:stable|canary)$",
+    re.IGNORECASE,
+)
+
+
+def _recommended_crs_422_rule(rule_name: str) -> str | None:
+  """Return the OWASP CRS 4.22 replacement for outdated CRS preconfigured WAF rule names."""
+  m = OWASP_CRS_OUTDATED_RULE_RE.match(rule_name.strip())
+  if not m:
+    return None
+  category = m.group("category").lower()
+  if category == "nodejs":
+    return "generic-v422-stable"
+  return f"{category}-v422-stable"
+
+
+def _extract_compute_region(resource_name: str, location: str) -> str | None:
+  """Return region name for a regional Compute Engine resource, or None if global."""
+  m = re.search(r"/regions/([^/]+)/", resource_name)
+  if m:
+    return m.group(1)
+  if location and location != "global":
+    return location
+  return None
+
 
 def build_console_url(
     asset_type: str, resource_name: str, project_id: str
@@ -698,6 +730,56 @@ class GCPProjectScanner:
                   url=console_url,
               )
           )
+
+      # Rule 1b: GCP_CLOUD_ARMOR_OUTDATED_CRS on SecurityPolicies
+      if asset_type == "compute.googleapis.com/SecurityPolicy":
+        policy_name = inner.get("name") or res_name.split("/")[-1]
+        region = _extract_compute_region(res_name, location)
+        scope_flag = f"--region={region}" if region else "--global"
+        for rule in inner.get("rules", []) or []:
+          if not isinstance(rule, dict):
+            continue
+          expr_text = (
+              (rule.get("match") or {}).get("expr") or {}
+          ).get("expression", "")
+          if not isinstance(expr_text, str) or not expr_text:
+            continue
+          priority = rule.get("priority", 1000)
+          for match in CLOUD_ARMOR_PRECONFIGURED_RE.finditer(expr_text):
+            rule_name = match.group("rule")
+            replacement = _recommended_crs_422_rule(rule_name)
+            if not replacement:
+              continue
+            alerts.append("GCP_CLOUD_ARMOR_OUTDATED_CRS")
+            self.findings.append(
+                SAIFFinding(
+                    rule_id="GCP_CLOUD_ARMOR_OUTDATED_CRS",
+                    severity="MEDIUM",
+                    saif_pillar="Pillar 1: Strong Foundations",
+                    owasp_category="LLM04: Model Denial of Service / WAF",
+                    category="Network & WAF",
+                    title=(
+                        "Cloud Armor Policy Uses Outdated OWASP CRS Preconfigured"
+                        " WAF Rule"
+                    ),
+                    description=(
+                        f"Security policy '{policy_name}' rule priority"
+                        f" {priority} uses outdated OWASP CRS rule"
+                        f" '{rule_name}' instead of OWASP CRS 4.22."
+                    ),
+                    remediation=(
+                        "Upgrade the rule expression to OWASP CRS 4.22"
+                        " (`-v422-stable`):\n```bash\ngcloud compute"
+                        f" security-policies rules update {priority}"
+                        f" --security-policy={policy_name} {scope_flag}"
+                        f" --expression=\"evaluatePreconfiguredWaf('{replacement}',"
+                        " {'sensitivity': 2})\""
+                        f" --project={self.project_id}\n```"
+                    ),
+                    location=res_name,
+                    url=console_url,
+                )
+            )
 
       # Rule 2: GCP_CMEK_MISSING on Buckets, Cloud SQL, BigQuery, Vertex AI
       if asset_type == "storage.googleapis.com/Bucket":

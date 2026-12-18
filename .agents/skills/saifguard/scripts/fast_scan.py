@@ -80,6 +80,35 @@ API_KEY_PATTERNS = [
     ),
 ]
 
+CLOUD_ARMOR_POLICY_RESOURCES = frozenset({
+    "google_compute_security_policy",
+    "google_compute_security_policy_rule",
+    "google_compute_region_security_policy",
+    "google_compute_region_security_policy_rule",
+})
+
+CLOUD_ARMOR_PRECONFIGURED_RE = re.compile(
+    r"""(?P<fn>evaluatePreconfigured(?:Waf|Expr))\(\s*['"](?P<rule>[^'"]+)['"]"""
+)
+
+OWASP_CRS_OUTDATED_RULE_RE = re.compile(
+    r"^(?P<category>sqli|xss|lfi|rfi|rce|methodenforcement|scannerdetection|"
+    r"protocolattack|php|sessionfixation|java|nodejs|generic)"
+    r"-(?:v30|v33)?-?(?:stable|canary)$",
+    re.IGNORECASE,
+)
+
+
+def _recommended_crs_422_rule(rule_name: str) -> str | None:
+  """Return the CRS 4.22 stable rule replacement if rule_name is an outdated OWASP CRS rule."""
+  m = OWASP_CRS_OUTDATED_RULE_RE.match(rule_name.strip())
+  if not m:
+    return None
+  category = m.group("category").lower()
+  if category == "nodejs":
+    return "generic-v422-stable"
+  return f"{category}-v422-stable"
+
 
 class SAIFScanner:
   """Scans repositories for SAIF and OWASP AI security violations."""
@@ -491,6 +520,17 @@ class SAIFScanner:
                 )
             )
 
+      # 2b. Cloud Armor Security Policy OWASP CRS Version Check
+      if res_type in CLOUD_ARMOR_POLICY_RESOURCES:
+        self._check_cloud_armor_outdated_crs(
+            file_path=file_path,
+            res_type=res_type,
+            res_name=res_name,
+            start_line=line_no,
+            block_lines=block_content,
+            all_lines=lines,
+        )
+
     # 3. Overly Permissive IAM Roles
     in_members_list = False
     for idx, line in enumerate(lines, start=1):
@@ -558,6 +598,54 @@ class SAIFScanner:
                   ),
               )
           )
+
+  def _check_cloud_armor_outdated_crs(
+      self,
+      file_path: pathlib.Path,
+      res_type: str,
+      res_name: str,
+      start_line: int,
+      block_lines: list[str],
+      all_lines: list[str],
+  ) -> None:
+    """Flag outdated OWASP CRS versions (< 4.22) in Cloud Armor policy expressions."""
+    for offset, raw_line in enumerate(block_lines):
+      stripped = raw_line.lstrip()
+      if stripped.startswith(("#", "//")):
+        continue
+      code_line = self._strip_hcl_comment(raw_line)
+      cur_line = start_line + offset
+      for match in CLOUD_ARMOR_PRECONFIGURED_RE.finditer(code_line):
+        fn_name = match.group("fn")
+        rule_name = match.group("rule")
+        replacement = _recommended_crs_422_rule(rule_name)
+        if not replacement:
+          continue
+        if self.is_rule_suppressed(
+            "TF_CLOUD_ARMOR_OUTDATED_CRS", file_path, cur_line, all_lines
+        ):
+          continue
+        self._record_finding(
+            Finding(
+                rule_id="TF_CLOUD_ARMOR_OUTDATED_CRS",
+                severity="MEDIUM",
+                saif_pillar="Pillar 1: Strong Foundations",
+                owasp_category="LLM05: Improper Output Handling",
+                file_path=str(file_path.relative_to(self.root_dir)),
+                line_number=cur_line,
+                message=(
+                    f"Cloud Armor resource '{res_type}.{res_name}' uses"
+                    f" outdated OWASP CRS rule '{rule_name}' via"
+                    f" `{fn_name}` instead of OWASP CRS 4.22."
+                ),
+                snippet=raw_line.strip(),
+                remediation=(
+                    "Migrate to OWASP CRS 4.22 using"
+                    f" `evaluatePreconfiguredWaf('{replacement}',"
+                    " {'sensitivity': 2})`."
+                ),
+            )
+        )
 
   def scan_tf_plan(self, plan_path: str | pathlib.Path) -> list[Finding]:
     """High-fidelity scan of `terraform show -json plan.out` output."""

@@ -9,11 +9,24 @@ Infrastructure supporting AI workloads must uphold the same baseline enterprise 
 * **Threat**: Direct Denial of Service (DDoS), volumetric prompt abuse, HTTP request smuggling targeting model inference APIs.
 * **Audit Checklist**:
   * Check `google_compute_backend_service` in Terraform for `security_policy`.
-  * Ensure external HTTPS Application Load Balancers have attached Cloud Armor policies with rate limiting and preconfigured WAF rules.
+  * Ensure external HTTPS Application Load Balancers have attached Cloud Armor policies with rate limiting and preconfigured OWASP CRS 4.22 WAF rules.
+  * Require **OWASP ModSecurity CRS 4.22** via `evaluatePreconfiguredWaf('<rule>-v422-stable', {'sensitivity': 2})` (e.g., `sqli-v422-stable`, `xss-v422-stable`, `lfi-v422-stable`, `rfi-v422-stable`, `rce-v422-stable`, `methodenforcement-v422-stable`, `scannerdetection-v422-stable`, `protocolattack-v422-stable`, `php-v422-stable`, `sessionfixation-v422-stable`, `java-v422-stable`, `generic-v422-stable`). Avoid legacy CRS 3.0/3.3 (`-v30-*`, `-v33-*`, `evaluatePreconfiguredExpr`); Node.js rules use `generic-v422-stable` in CRS 4.22.
 * **Remediation**:
 ```hcl
 resource "google_compute_security_policy" "ai_armor_policy" {
   name = "ai-endpoint-protection"
+
+  rule {
+    action   = "deny(403)"
+    priority = 1000
+    match {
+      expr {
+        expression = "evaluatePreconfiguredWaf('sqli-v422-stable', {'sensitivity': 2}) || evaluatePreconfiguredWaf('xss-v422-stable', {'sensitivity': 2})"
+      }
+    }
+    description = "OWASP CRS 4.22 SQLi and XSS protection"
+  }
+
   rule {
     action   = "rate_based_ban"
     priority = "100"
