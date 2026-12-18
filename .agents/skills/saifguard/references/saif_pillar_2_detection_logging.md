@@ -35,6 +35,7 @@ resource "google_project_iam_audit_config" "aiplatform_audit" {
 ---
 
 ## 3. Telemetry & Token Anomaly Alerts
-* **Threat**: Denial-of-Wallet attacks, model scraping via automated high-frequency queries.
+* **Threat**: Denial-of-Wallet attacks, model scraping via automated high-frequency queries, or sensitive payload leakage in overly verbose edge logs.
 * **Audit Checklist**:
   * Ensure Cloud Monitoring alert policies track prompt token consumption spikes and error rate jumps (HTTP 429 / 5xx).
+  * Keep Cloud Armor security policy logging at `NORMAL` (default) for production baselines; reserve `VERBOSE` strictly for temporary rule tuning and troubleshooting to avoid persisting matched request headers/payloads (OWASP LLM02) and inflated log volume.

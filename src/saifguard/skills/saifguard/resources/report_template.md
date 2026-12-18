@@ -57,5 +57,5 @@
 
 | Role | Name / Identifier | Decision | Date | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **FDE AI Security Lead** | `SAIFGuard Automated Auditor` | `<🟢 Approved | 🟠 Conditional | 🔴 Action Required>` | `<YYYY-MM-DD>` | `<Key required actions>` |
+| **FDE AI Security Lead** | `SAIFGuard Automated Auditor` | `<🟢 Approved / 🟠 Conditional / 🔴 Action Required>` | `<YYYY-MM-DD>` | `<Key required actions>` |
 | **Customer CISO / AppSec Lead** | — | ⬜ Approved / ⬜ Conditional | — | — |

@@ -1,20 +1,27 @@
+from email import message
+import io
 import json
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+import urllib.error
+import urllib.request
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+SCRIPTS_DIR = Path(__file__).resolve().parents[2] / "src" / "saifguard" / "skills" / "saifguard" / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
-from saifguard.skills.saifguard.scripts.gcp_scan import (
+from gcp_scan import (
+    GCPProjectScanner,
     format_gcp_markdown_report,
     format_sarif,
     scan_gcp_project,
 )
 
-FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
+FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures"
 
 
 class TestGCPProjectScanner(unittest.TestCase):
@@ -45,10 +52,12 @@ class TestGCPProjectScanner(unittest.TestCase):
         self.assertNotIn("Revision", types_in_compressed)
         self.assertNotIn("Route", types_in_compressed)
 
-        # Verify markdown report rendering
+        # Verify markdown report rendering including Low column
         md = format_gcp_markdown_report(result)
-        self.assertIn("# 🛡️ SAIFGuard Security Audit Report — GCP Project `gcp-project`", md)
+        self.assertIn("SAIFGuard Security Audit Report", md)
+        self.assertIn("gcp-project", md)
         self.assertIn("Executive Summary Scorecard", md)
+        self.assertIn("| SAIF Pillar | Critical | High | Medium | Low | Status |", md)
         self.assertIn("Audit Coverage & API Visibility", md)
 
         # Verify SARIF 2.1.0 valid JSON export
@@ -56,6 +65,577 @@ class TestGCPProjectScanner(unittest.TestCase):
         sarif_obj = json.loads(sarif_str)
         self.assertEqual(sarif_obj["version"], "2.1.0")
         self.assertGreater(len(sarif_obj["runs"][0]["results"]), 0)
+
+    def test_compliant_resource_data_assets_produce_no_false_positives(self):
+        with tempfile.TemporaryDirectory(prefix="saif_gcp_ok_") as tmp:
+            tmp_dir = Path(tmp)
+            assets_path = tmp_dir / "compliant_assets.json"
+            iam_path = tmp_dir / "compliant_iam.json"
+            ma_path = tmp_dir / "compliant_model_armor.json"
+
+            assets_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "assetType": "compute.googleapis.com/BackendService",
+                            "name": "//compute.googleapis.com/projects/example-project/global/backendServices/ai-gateway",
+                            "resource": {
+                                "data": {
+                                    "name": "ai-gateway",
+                                    "loadBalancingScheme": "EXTERNAL_MANAGED",
+                                    "securityPolicy": "projects/example-project/global/securityPolicies/ai-waf",
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "storage.googleapis.com/Bucket",
+                            "name": "//storage.googleapis.com/example-data-bucket",
+                            "resource": {
+                                "data": {
+                                    "name": "example-data-bucket",
+                                    "encryption": {
+                                        "defaultKmsKeyName": "projects/example-project/locations/us/keyRings/kr/cryptoKeys/k"
+                                    },
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "iam.googleapis.com/ServiceAccountKey",
+                            "name": "//iam.googleapis.com/projects/example-project/serviceAccounts/ai-sa@example-project.iam.gserviceaccount.com/keys/5678",
+                            "resource": {"data": {"keyType": "SYSTEM_MANAGED"}},
+                        },
+                        {
+                            "assetType": "aiplatform.googleapis.com/Endpoint",
+                            "name": "//aiplatform.googleapis.com/projects/example-project/locations/us-central1/endpoints/2002",
+                            "resource": {
+                                "data": {
+                                    "displayName": "private-llm-endpoint",
+                                    "privateServiceConnectConfig": {
+                                        "enablePrivateServiceConnect": True
+                                    },
+                                }
+                            },
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            iam_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "resource": "//cloudresourcemanager.googleapis.com/projects/example-project",
+                            "policy": {
+                                "bindings": [
+                                    {
+                                        "role": "roles/aiplatform.user",
+                                        "members": [
+                                            "serviceAccount:ai-sa@example-project.iam.gserviceaccount.com"
+                                        ],
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            ma_path.write_text(
+                json.dumps(
+                    {
+                        "templates": [
+                            {
+                                "name": "projects/example-project/locations/global/templates/default"
+                            }
+                        ],
+                        "floor_settings": [{"enableFloorSettingEnforcement": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            result = scan_gcp_project(
+                project_id="example-project",
+                mock_assets_path=str(assets_path),
+                mock_iam_path=str(iam_path),
+                mock_model_armor_path=str(ma_path),
+            )
+            self.assertEqual(result["findings"], [])
+
+    def test_bucket_public_iam_remediation_matches_resource_and_principal(self):
+        with tempfile.TemporaryDirectory(prefix="saif_gcp_iam_") as tmp:
+            tmp_dir = Path(tmp)
+            assets_path = tmp_dir / "assets.json"
+            iam_path = tmp_dir / "iam.json"
+            assets_path.write_text("[]", encoding="utf-8")
+            iam_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "resource": "//storage.googleapis.com/example-data-bucket",
+                            "policy": {
+                                "bindings": [
+                                    {
+                                        "role": "roles/storage.objectViewer",
+                                        "members": ["allAuthenticatedUsers"],
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            result = scan_gcp_project(
+                project_id="example-project",
+                mock_assets_path=str(assets_path),
+                mock_iam_path=str(iam_path),
+            )
+            bucket_iam = [
+                f
+                for f in result["findings"]
+                if f["rule_id"] == "GCP_IAM_PRIMITIVE_OR_PUBLIC"
+                and "example-data-bucket" in f["location"]
+            ]
+            self.assertEqual(len(bucket_iam), 1)
+            self.assertIn(
+                "gcloud storage buckets remove-iam-policy-binding gs://example-data-bucket",
+                bucket_iam[0]["remediation"],
+            )
+            self.assertIn(
+                "--member='allAuthenticatedUsers'",
+                bucket_iam[0]["remediation"],
+            )
+
+    def test_fetch_model_armor_403_records_visibility_gap_and_singular_url(
+        self,
+    ):
+        scanner = GCPProjectScanner("example-project")
+        requested_urls = []
+
+        def fake_urlopen(req, timeout=5, context=None):
+            del timeout, context
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            requested_urls.append(url)
+            raise urllib.error.HTTPError(
+                url=url,
+                code=403,
+                msg="Forbidden",
+                hdrs=message.Message(),
+                fp=io.BytesIO(b"PERMISSION_DENIED"),
+            )
+
+        fake_proc = subprocess.CompletedProcess(
+            args=["gcloud", "auth", "print-access-token"],
+            returncode=0,
+            stdout="fake-token\n",
+            stderr="",
+        )
+        with (
+            mock.patch.object(subprocess, "run", autospec=True, return_value=fake_proc),
+            mock.patch.object(
+                urllib.request,
+                "urlopen",
+                autospec=True,
+                side_effect=fake_urlopen,
+            ),
+        ):
+            scanner.fetch_model_armor()
+            scanner.compress_and_evaluate()
+
+        self.assertTrue(any(u.endswith("/floorSetting") for u in requested_urls))
+        self.assertFalse(any(u.endswith("/floorSettings") for u in requested_urls))
+
+        rule_ids = {f.rule_id for f in scanner.findings}
+        self.assertIn("GCP_AUDIT_VISIBILITY_GAP", rule_ids)
+        self.assertNotIn("GCP_MODEL_ARMOR_MISSING", rule_ids)
+
+    def test_scorecard_marks_medium_finding_as_review_recommended(self):
+        report = format_gcp_markdown_report(
+            {
+                "project_id": "example-project",
+                "timestamp": "2026-11-27T00:00:00Z",
+                "coverage": {},
+                "stats": {"raw_resources_count": 1, "compression_reduction_pct": 0},
+                "findings": [
+                    {
+                        "rule_id": "GCP_CMEK_MISSING",
+                        "severity": "MEDIUM",
+                        "saif_pillar": "Pillar 1: Strong Foundations",
+                        "owasp_category": "LLM08: Vector and Embedding Weaknesses",
+                        "title": "Dataset missing CMEK",
+                        "description": "Missing CMEK",
+                        "remediation": "Set CMEK",
+                        "location": "ds",
+                        "url": "https://console.cloud.google.com/bigquery?project=example-project",
+                    }
+                ],
+            }
+        )
+        self.assertIn(
+            "| **Pillar 1: Strong Foundations** | 0 | 0 | 1 | 0 | 🟡 Review Recommended |",
+            report,
+        )
+
+    def test_gcp_scan_flags_outdated_cloud_armor_crs(self):
+        with tempfile.TemporaryDirectory(prefix="saif_gcp_crs_") as tmp:
+            tmp_dir = Path(tmp)
+            assets_path = tmp_dir / "assets.json"
+            iam_path = tmp_dir / "iam.json"
+            ma_path = tmp_dir / "ma.json"
+            assets_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "assetType": "compute.googleapis.com/SecurityPolicy",
+                            "name": "//compute.googleapis.com/projects/example-project/global/securityPolicies/old-waf",
+                            "location": "global",
+                            "resource": {
+                                "data": {
+                                    "name": "old-waf",
+                                    "rules": [
+                                        {
+                                            "priority": 1000,
+                                            "action": "deny(403)",
+                                            "match": {
+                                                "expr": {
+                                                    "expression": "evaluatePreconfiguredWaf('sqli-v33-stable')"
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "priority": 1010,
+                                            "action": "deny(403)",
+                                            "match": {
+                                                "expr": {
+                                                    "expression": "evaluatePreconfiguredWaf('xss-v422-stable', {'sensitivity': 2})"
+                                                }
+                                            },
+                                        },
+                                    ],
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "compute.googleapis.com/SecurityPolicy",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/me-central2/securityPolicies/regional-old-waf",
+                            "location": "me-central2",
+                            "resource": {
+                                "data": {
+                                    "name": "regional-old-waf",
+                                    "rules": [
+                                        {
+                                            "priority": 1000,
+                                            "action": "deny(403)",
+                                            "match": {
+                                                "expr": {
+                                                    "expression": "evaluatePreconfiguredExpr('rce-v30-stable')"
+                                                }
+                                            },
+                                        }
+                                    ],
+                                }
+                            },
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            iam_path.write_text("[]", encoding="utf-8")
+            ma_path.write_text(
+                json.dumps(
+                    {
+                        "templates": [{"name": "t1"}],
+                        "floor_settings": [{"enableFloorSettingEnforcement": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            result = scan_gcp_project(
+                project_id="example-project",
+                mock_assets_path=str(assets_path),
+                mock_iam_path=str(iam_path),
+                mock_model_armor_path=str(ma_path),
+            )
+            crs_findings = [
+                f
+                for f in result["findings"]
+                if f["rule_id"] == "GCP_CLOUD_ARMOR_OUTDATED_CRS"
+            ]
+            self.assertEqual(len(crs_findings), 2)
+            global_f = [
+                f
+                for f in crs_findings
+                if "old-waf" in f["location"] and "regional" not in f["location"]
+            ][0]
+            regional_f = [
+                f for f in crs_findings if "regional-old-waf" in f["location"]
+            ][0]
+            self.assertIn("sqli-v422-stable", global_f["remediation"])
+            self.assertIn("--global", global_f["remediation"])
+            self.assertIn("rce-v422-stable", regional_f["remediation"])
+            self.assertIn("--region=me-central2", regional_f["remediation"])
+
+    def test_gcp_scan_flags_internal_alb_without_cloud_armor_using_regional_cmd(
+        self,
+    ):
+        with tempfile.TemporaryDirectory(prefix="saif_gcp_ilb_") as tmp:
+            tmp_dir = Path(tmp)
+            assets_path = tmp_dir / "assets.json"
+            iam_path = tmp_dir / "iam.json"
+            ma_path = tmp_dir / "ma.json"
+            assets_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "assetType": "compute.googleapis.com/BackendService",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/me-central2/backendServices/apigee-ilb-backend",
+                            "location": "me-central2",
+                            "resource": {
+                                "data": {
+                                    "name": "apigee-ilb-backend",
+                                    "loadBalancingScheme": "INTERNAL_MANAGED",
+                                    "protocol": "HTTPS",
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "compute.googleapis.com/BackendService",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/me-central2/backendServices/l4-passthrough-nlb",
+                            "location": "me-central2",
+                            "resource": {
+                                "data": {
+                                    "name": "l4-passthrough-nlb",
+                                    "loadBalancingScheme": "INTERNAL",
+                                    "protocol": "TCP",
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "compute.googleapis.com/BackendService",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/me-central2/backendServices/protected-ilb",
+                            "location": "me-central2",
+                            "resource": {
+                                "data": {
+                                    "name": "protected-ilb",
+                                    "loadBalancingScheme": "INTERNAL_MANAGED",
+                                    "protocol": "HTTPS",
+                                    "securityPolicy": "projects/example-project/regions/me-central2/securityPolicies/internal-waf",
+                                }
+                            },
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            iam_path.write_text("[]", encoding="utf-8")
+            ma_path.write_text(
+                json.dumps(
+                    {
+                        "templates": [{"name": "t1"}],
+                        "floor_settings": [{"enableFloorSettingEnforcement": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            result = scan_gcp_project(
+                project_id="example-project",
+                mock_assets_path=str(assets_path),
+                mock_iam_path=str(iam_path),
+                mock_model_armor_path=str(ma_path),
+            )
+            armor_findings = [
+                f
+                for f in result["findings"]
+                if f["rule_id"] == "GCP_CLOUD_ARMOR_MISSING"
+            ]
+            self.assertEqual(len(armor_findings), 1)
+            finding = armor_findings[0]
+            self.assertEqual(finding["severity"], "HIGH")
+            self.assertIn("apigee-ilb-backend", finding["location"])
+            self.assertIn("--region=me-central2", finding["remediation"])
+            self.assertIn("--type=CLOUD_ARMOR", finding["remediation"])
+            self.assertNotIn("--global", finding["remediation"])
+
+    def test_gcp_scan_flags_cloud_armor_priority_ordering_issues(self):
+        with tempfile.TemporaryDirectory(prefix="saif_gcp_prio_") as tmp:
+            tmp_dir = Path(tmp)
+            assets_path = tmp_dir / "assets.json"
+            iam_path = tmp_dir / "iam.json"
+            ma_path = tmp_dir / "ma.json"
+            assets_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "assetType": "compute.googleapis.com/SecurityPolicy",
+                            "name": "//compute.googleapis.com/projects/example-project/global/securityPolicies/short-circuit-policy",
+                            "location": "global",
+                            "resource": {
+                                "data": {
+                                    "name": "short-circuit-policy",
+                                    "rules": [
+                                        {
+                                            "priority": 900,
+                                            "action": "rate_based_ban",
+                                            "match": {
+                                                "versionedExpr": "SRC_IPS_V1",
+                                                "config": {"srcIpRanges": ["*"]},
+                                            },
+                                        },
+                                        {
+                                            "priority": 1000,
+                                            "action": "deny(403)",
+                                            "match": {
+                                                "expr": {
+                                                    "expression": "evaluatePreconfiguredWaf('sqli-v422-stable')"
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "priority": 2147483647,
+                                            "action": "allow",
+                                            "match": {
+                                                "versionedExpr": "SRC_IPS_V1",
+                                                "config": {"srcIpRanges": ["*"]},
+                                            },
+                                        },
+                                    ],
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "compute.googleapis.com/SecurityPolicy",
+                            "name": "//compute.googleapis.com/projects/example-project/global/securityPolicies/preview-ordering-policy",
+                            "location": "global",
+                            "resource": {
+                                "data": {
+                                    "name": "preview-ordering-policy",
+                                    "rules": [
+                                        {
+                                            "priority": 900,
+                                            "action": "deny(403)",
+                                            "preview": True,
+                                            "match": {
+                                                "expr": {
+                                                    "expression": "evaluatePreconfiguredWaf('xss-v422-stable')"
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "priority": 1000,
+                                            "action": "deny(403)",
+                                            "match": {
+                                                "expr": {
+                                                    "expression": "origin.region_code != 'KW'"
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "priority": 2147483647,
+                                            "action": "allow",
+                                            "match": {
+                                                "versionedExpr": "SRC_IPS_V1",
+                                                "config": {"srcIpRanges": ["*"]},
+                                            },
+                                        },
+                                    ],
+                                }
+                            },
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            iam_path.write_text("[]", encoding="utf-8")
+            ma_path.write_text(
+                json.dumps(
+                    {
+                        "templates": [{"name": "t1"}],
+                        "floor_settings": [{"enableFloorSettingEnforcement": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            result = scan_gcp_project(
+                project_id="example-project",
+                mock_assets_path=str(assets_path),
+                mock_iam_path=str(iam_path),
+                mock_model_armor_path=str(ma_path),
+            )
+            prio_findings = [
+                f
+                for f in result["findings"]
+                if f["rule_id"] == "GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER"
+            ]
+            self.assertEqual(len(prio_findings), 2)
+            by_loc = {f["location"].split("/")[-1]: f for f in prio_findings}
+            self.assertEqual(by_loc["short-circuit-policy"]["severity"], "HIGH")
+            self.assertEqual(by_loc["preview-ordering-policy"]["severity"], "MEDIUM")
+
+    def test_gcp_scan_flags_cloud_armor_verbose_logging_as_low(self):
+        with tempfile.TemporaryDirectory(prefix="saif_gcp_log_") as tmp:
+            tmp_dir = Path(tmp)
+            assets_path = tmp_dir / "assets.json"
+            iam_path = tmp_dir / "iam.json"
+            ma_path = tmp_dir / "ma.json"
+            assets_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "assetType": "compute.googleapis.com/SecurityPolicy",
+                            "name": "//compute.googleapis.com/projects/example-project/global/securityPolicies/verbose-waf",
+                            "location": "global",
+                            "resource": {
+                                "data": {
+                                    "name": "verbose-waf",
+                                    "advancedOptionsConfig": {"logLevel": "VERBOSE"},
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "compute.googleapis.com/SecurityPolicy",
+                            "name": "//compute.googleapis.com/projects/example-project/global/securityPolicies/normal-waf",
+                            "location": "global",
+                            "resource": {
+                                "data": {
+                                    "name": "normal-waf",
+                                    "advancedOptionsConfig": {"logLevel": "NORMAL"},
+                                }
+                            },
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            iam_path.write_text("[]", encoding="utf-8")
+            ma_path.write_text(
+                json.dumps(
+                    {
+                        "templates": [{"name": "t1"}],
+                        "floor_settings": [{"enableFloorSettingEnforcement": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            result = scan_gcp_project(
+                project_id="example-project",
+                mock_assets_path=str(assets_path),
+                mock_iam_path=str(iam_path),
+                mock_model_armor_path=str(ma_path),
+            )
+            log_findings = [
+                f
+                for f in result["findings"]
+                if f["rule_id"] == "GCP_CLOUD_ARMOR_VERBOSE_LOGGING"
+            ]
+            self.assertEqual(len(log_findings), 1)
+            self.assertEqual(log_findings[0]["severity"], "LOW")
+            self.assertIn("--log-level=NORMAL", log_findings[0]["remediation"])
 
 
 if __name__ == "__main__":
