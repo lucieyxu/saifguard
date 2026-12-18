@@ -750,14 +750,15 @@ class GCPProjectScanner:
               )
           )
 
-      # Rule 1b: GCP_CLOUD_ARMOR_OUTDATED_CRS on SecurityPolicies
+      # Rule 1b & 1c: GCP_CLOUD_ARMOR_OUTDATED_CRS & Priority Ordering
       if asset_type == "compute.googleapis.com/SecurityPolicy":
         policy_name = inner.get("name") or res_name.split("/")[-1]
         region = _extract_compute_region(res_name, location)
         scope_flag = f"--region={region}" if region else "--global"
-        for rule in inner.get("rules", []) or []:
-          if not isinstance(rule, dict):
-            continue
+        raw_rules = [
+            r for r in (inner.get("rules", []) or []) if isinstance(r, dict)
+        ]
+        for rule in raw_rules:
           expr_text = (
               (rule.get("match") or {}).get("expr") or {}
           ).get("expression", "")
@@ -799,6 +800,103 @@ class GCPProjectScanner:
                     url=console_url,
                 )
             )
+
+        # Rule 1c: GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER
+        enforced_denies: list[int] = []
+        for rule in raw_rules:
+          act = str(rule.get("action", "")).lower()
+          if not rule.get("preview") and act.startswith("deny"):
+            enforced_denies.append(int(rule.get("priority", 2147483647)))
+        if enforced_denies:
+          non_default_denies = [p for p in enforced_denies if p < 2147483647]
+          flagged_prio_issue = False
+          for rule in raw_rules:
+            act = str(rule.get("action", "")).lower()
+            prio = int(rule.get("priority", 2147483647))
+            preview = bool(rule.get("preview", False))
+            match_obj = rule.get("match") or {}
+            src_ranges = (match_obj.get("config") or {}).get("srcIpRanges", [])
+            expr_val = (match_obj.get("expr") or {}).get("expression", "")
+            is_broad = "*" in (src_ranges or []) or (
+                isinstance(expr_val, str) and expr_val.strip().lower() == "true"
+            )
+            if (
+                not preview
+                and act in ("rate_based_ban", "throttle")
+                and is_broad
+            ):
+              bypassed = sorted(p for p in enforced_denies if p > prio)
+              if bypassed:
+                alerts.append("GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER")
+                self.findings.append(
+                    SAIFFinding(
+                        rule_id="GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER",
+                        severity="HIGH",
+                        saif_pillar="Pillar 1: Strong Foundations",
+                        owasp_category="LLM04: Model Denial of Service / WAF",
+                        category="Network & WAF",
+                        title=(
+                            "Cloud Armor Rate-Limiting Rule Short-Circuits"
+                            " Lower-Priority Deny/WAF Rules"
+                        ),
+                        description=(
+                            f"Security policy '{policy_name}' places broad"
+                            f" `{act}` rule at priority {prio} ahead of"
+                            f" enforced deny rule(s) at {bypassed};"
+                            " `conform_action=allow` short-circuits and"
+                            " bypasses subsequent deny/WAF rules."
+                        ),
+                        remediation=(
+                            "Recreate the rate-limiting rule at a numerically"
+                            " higher priority (e.g., 5000+) after all deny/WAF"
+                            " rules using `gcloud compute security-policies"
+                            f" rules create 5000 --security-policy={policy_name}"
+                            f" {scope_flag} --project={self.project_id}` and"
+                            f" delete priority {prio}."
+                        ),
+                        location=res_name,
+                        url=console_url,
+                    )
+                )
+                flagged_prio_issue = True
+                break
+          if not flagged_prio_issue and non_default_denies:
+            for rule in raw_rules:
+              if not rule.get("preview"):
+                continue
+              prio = int(rule.get("priority", 2147483647))
+              later_denies = sorted(p for p in non_default_denies if p > prio)
+              if later_denies:
+                alerts.append("GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER")
+                self.findings.append(
+                    SAIFFinding(
+                        rule_id="GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER",
+                        severity="MEDIUM",
+                        saif_pillar="Pillar 2: Detection & Monitoring",
+                        owasp_category="LLM04: Model Denial of Service / WAF",
+                        category="Network & WAF",
+                        title=(
+                            "Cloud Armor Preview Rule Placed Ahead of Enforced"
+                            " Deny Rules"
+                        ),
+                        description=(
+                            f"Security policy '{policy_name}' places preview"
+                            f" rule at priority {prio} ahead of enforced deny"
+                            f" rule(s) at {later_denies}; load balancer logs"
+                            " will evaluate and log preview matches on"
+                            " otherwise blocked traffic."
+                        ),
+                        remediation=(
+                            "Place preview/WAF rules at a numerically higher"
+                            " priority than explicit IP/geo deny rules so"
+                            " blocked traffic is rejected before preview"
+                            " evaluation."
+                        ),
+                        location=res_name,
+                        url=console_url,
+                    )
+                )
+                break
 
       # Rule 2: GCP_CMEK_MISSING on Buckets, Cloud SQL, BigQuery, Vertex AI
       if asset_type == "storage.googleapis.com/Bucket":

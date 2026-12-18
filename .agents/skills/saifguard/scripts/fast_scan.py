@@ -417,6 +417,7 @@ class SAIFScanner:
     resource_pattern = re.compile(
         r'resource\s+"([^"]+)"\s+"([^"]+)"\s*\{', re.MULTILINE
     )
+    standalone_ca_rules: dict[str, list[dict[str, Any]]] = {}
     for match in resource_pattern.finditer(content):
       res_type = match.group(1)
       res_name = match.group(2)
@@ -547,7 +548,7 @@ class SAIFScanner:
                   )
               )
 
-      # 2b. Cloud Armor Security Policy OWASP CRS Version Check
+      # 2b. Cloud Armor Security Policy OWASP CRS & Priority Ordering Checks
       if res_type in CLOUD_ARMOR_POLICY_RESOURCES:
         self._check_cloud_armor_outdated_crs(
             file_path=file_path,
@@ -557,6 +558,48 @@ class SAIFScanner:
             block_lines=block_content,
             all_lines=lines,
         )
+        if res_type == "google_compute_security_policy":
+          inline_rules = self._extract_cloud_armor_inline_rules(block_content)
+          self._check_cloud_armor_rule_priorities(
+              file_path=file_path,
+              res_type=res_type,
+              res_name=res_name,
+              line_no=line_no,
+              rules=inline_rules,
+              all_lines=lines,
+          )
+        elif res_type in (
+            "google_compute_security_policy_rule",
+            "google_compute_region_security_policy_rule",
+        ):
+          parsed_rule = self._parse_cloud_armor_rule_block(block_str)
+          if parsed_rule is not None:
+            policy_key_m = re.search(
+                r"\bsecurity_policy\s*=\s*([^\n]+)", block_str
+            )
+            policy_key = (
+                self._strip_hcl_comment(policy_key_m.group(1))
+                .strip('"')
+                .strip("'")
+                if policy_key_m
+                else res_name
+            )
+            parsed_rule["line_no"] = line_no
+            parsed_rule["res_type"] = res_type
+            parsed_rule["res_name"] = res_name
+            standalone_ca_rules.setdefault(policy_key, []).append(parsed_rule)
+
+    for policy_key, rules_list in standalone_ca_rules.items():
+      first_rule = rules_list[0]
+      self._check_cloud_armor_rule_priorities(
+          file_path=file_path,
+          res_type=str(first_rule["res_type"]),
+          res_name=str(first_rule["res_name"]),
+          line_no=int(first_rule["line_no"]),
+          rules=rules_list,
+          all_lines=lines,
+          policy_label=policy_key,
+      )
 
     # 3. Overly Permissive IAM Roles
     in_members_list = False
@@ -673,6 +716,167 @@ class SAIFScanner:
                 ),
             )
         )
+
+  def _parse_cloud_armor_rule_block(
+      self, rule_block: str
+  ) -> dict[str, Any] | None:
+    """Parse priority, action, preview, and wildcard-match traits from an HCL rule block."""
+    uncommented = "\n".join(
+        self._strip_hcl_comment(ln)
+        for ln in rule_block.splitlines()
+        if not ln.lstrip().startswith(("#", "//"))
+    )
+    prio_m = re.search(r'\bpriority\s*=\s*"?(\d+)"?', uncommented)
+    act_m = re.search(r'\baction\s*=\s*"([^"]+)"', uncommented)
+    if not prio_m or not act_m:
+      return None
+    preview_m = re.search(r"\bpreview\s*=\s*(true|false)\b", uncommented)
+    is_broad = bool(
+        re.search(r'\bsrc_ip_ranges\s*=\s*\[[^\]]*"\*"[^\]]*\]', uncommented)
+        or re.search(r'\bexpression\s*=\s*"true"', uncommented, re.IGNORECASE)
+    )
+    return {
+        "priority": int(prio_m.group(1)),
+        "action": act_m.group(1).strip().lower(),
+        "preview": bool(preview_m and preview_m.group(1) == "true"),
+        "is_broad": is_broad,
+    }
+
+  def _extract_cloud_armor_inline_rules(
+      self, block_lines: list[str]
+  ) -> list[dict[str, Any]]:
+    """Extract inline `rule { ... }` definitions from a `google_compute_security_policy`."""
+    rules: list[dict[str, Any]] = []
+    idx = 0
+    while idx < len(block_lines):
+      stripped = block_lines[idx].lstrip()
+      if not stripped.startswith(("#", "//")) and re.match(
+          r"^rule\s*\{", stripped
+      ):
+        brace_depth = 0
+        rule_lines: list[str] = []
+        while idx < len(block_lines):
+          cur = block_lines[idx]
+          rule_lines.append(cur)
+          brace_depth += cur.count("{") - cur.count("}")
+          idx += 1
+          if brace_depth <= 0:
+            break
+        parsed = self._parse_cloud_armor_rule_block("\n".join(rule_lines))
+        if parsed is not None:
+          rules.append(parsed)
+        continue
+      idx += 1
+    return rules
+
+  def _check_cloud_armor_rule_priorities(
+      self,
+      file_path: pathlib.Path,
+      res_type: str,
+      res_name: str,
+      line_no: int,
+      rules: list[dict[str, Any]],
+      all_lines: list[str],
+      policy_label: str | None = None,
+  ) -> None:
+    """Flag Cloud Armor rule priority ordering flaws (rate-limit bypass or preview before deny)."""
+    if len(rules) < 2:
+      return
+    enforced_denies = [
+        r
+        for r in rules
+        if not r["preview"] and str(r["action"]).startswith("deny")
+    ]
+    if not enforced_denies:
+      return
+    non_default_denies = [
+        r for r in enforced_denies if int(r["priority"]) < 2147483647
+    ]
+    label = policy_label or f"{res_type}.{res_name}"
+
+    for r in rules:
+      prio = int(r["priority"])
+      action = str(r["action"])
+      if (
+          not r["preview"]
+          and action in ("rate_based_ban", "throttle")
+          and r["is_broad"]
+      ):
+        bypassed = [d for d in enforced_denies if int(d["priority"]) > prio]
+        if bypassed:
+          if not self.is_rule_suppressed(
+              "TF_CLOUD_ARMOR_RULE_PRIORITY_ORDER", file_path, line_no, all_lines
+          ):
+            lower_prios = ", ".join(
+                str(d["priority"])
+                for d in sorted(bypassed, key=lambda x: int(x["priority"]))
+            )
+            self._record_finding(
+                Finding(
+                    rule_id="TF_CLOUD_ARMOR_RULE_PRIORITY_ORDER",
+                    severity="HIGH",
+                    saif_pillar="Pillar 1: Strong Foundations",
+                    owasp_category="LLM04: Model Denial of Service / WAF",
+                    file_path=str(file_path.relative_to(self.root_dir)),
+                    line_number=line_no,
+                    message=(
+                        f"Cloud Armor policy '{label}' places broad"
+                        f" `{action}` rule (priority {prio}) ahead of enforced"
+                        f" deny rule(s) at priority {lower_prios};"
+                        " `conform_action = \"allow\"` short-circuits"
+                        " evaluation and bypasses lower-priority WAF/deny"
+                        " rules."
+                    ),
+                    snippet=f'resource "{res_type}" "{res_name}"',
+                    remediation=(
+                        "Move rate-limiting (`rate_based_ban`/`throttle`) to a"
+                        " numerically higher priority (e.g., 5000+) after all"
+                        " explicit deny and OWASP WAF rules, and avoid wildcard"
+                        " rate-limiting ahead of default-deny rules."
+                    ),
+                )
+            )
+          return
+
+    for r in rules:
+      prio = int(r["priority"])
+      if r["preview"]:
+        later_denies = [
+            d for d in non_default_denies if int(d["priority"]) > prio
+        ]
+        if later_denies:
+          if not self.is_rule_suppressed(
+              "TF_CLOUD_ARMOR_RULE_PRIORITY_ORDER", file_path, line_no, all_lines
+          ):
+            lower_prios = ", ".join(
+                str(d["priority"])
+                for d in sorted(later_denies, key=lambda x: int(x["priority"]))
+            )
+            self._record_finding(
+                Finding(
+                    rule_id="TF_CLOUD_ARMOR_RULE_PRIORITY_ORDER",
+                    severity="MEDIUM",
+                    saif_pillar="Pillar 2: Detection & Monitoring",
+                    owasp_category="LLM04: Model Denial of Service / WAF",
+                    file_path=str(file_path.relative_to(self.root_dir)),
+                    line_number=line_no,
+                    message=(
+                        f"Cloud Armor policy '{label}' places preview rule"
+                        f" (priority {prio}) ahead of enforced deny rule(s) at"
+                        f" priority {lower_prios}; load balancer logs will"
+                        " evaluate and log preview matches on otherwise"
+                        " blocked traffic."
+                    ),
+                    snippet=f'resource "{res_type}" "{res_name}"',
+                    remediation=(
+                        "Place explicit IP/geo deny rules at higher precedence"
+                        " (lower priority numbers) than preview/WAF rules so"
+                        " blocked traffic is rejected before preview"
+                        " evaluation and logging."
+                    ),
+                )
+            )
+          return
 
   def scan_tf_plan(self, plan_path: str | pathlib.Path) -> list[Finding]:
     """High-fidelity scan of `terraform show -json plan.out` output."""

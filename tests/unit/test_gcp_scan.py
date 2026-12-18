@@ -460,6 +460,122 @@ class TestGCPProjectScanner(unittest.TestCase):
             self.assertIn("--type=CLOUD_ARMOR", finding["remediation"])
             self.assertNotIn("--global", finding["remediation"])
 
+    def test_gcp_scan_flags_cloud_armor_priority_ordering_issues(self):
+        with tempfile.TemporaryDirectory(prefix="saif_gcp_prio_") as tmp:
+            tmp_dir = Path(tmp)
+            assets_path = tmp_dir / "assets.json"
+            iam_path = tmp_dir / "iam.json"
+            ma_path = tmp_dir / "ma.json"
+            assets_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "assetType": "compute.googleapis.com/SecurityPolicy",
+                            "name": "//compute.googleapis.com/projects/example-project/global/securityPolicies/short-circuit-policy",
+                            "location": "global",
+                            "resource": {
+                                "data": {
+                                    "name": "short-circuit-policy",
+                                    "rules": [
+                                        {
+                                            "priority": 900,
+                                            "action": "rate_based_ban",
+                                            "match": {
+                                                "versionedExpr": "SRC_IPS_V1",
+                                                "config": {"srcIpRanges": ["*"]},
+                                            },
+                                        },
+                                        {
+                                            "priority": 1000,
+                                            "action": "deny(403)",
+                                            "match": {
+                                                "expr": {
+                                                    "expression": "evaluatePreconfiguredWaf('sqli-v422-stable')"
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "priority": 2147483647,
+                                            "action": "allow",
+                                            "match": {
+                                                "versionedExpr": "SRC_IPS_V1",
+                                                "config": {"srcIpRanges": ["*"]},
+                                            },
+                                        },
+                                    ],
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "compute.googleapis.com/SecurityPolicy",
+                            "name": "//compute.googleapis.com/projects/example-project/global/securityPolicies/preview-ordering-policy",
+                            "location": "global",
+                            "resource": {
+                                "data": {
+                                    "name": "preview-ordering-policy",
+                                    "rules": [
+                                        {
+                                            "priority": 900,
+                                            "action": "deny(403)",
+                                            "preview": True,
+                                            "match": {
+                                                "expr": {
+                                                    "expression": "evaluatePreconfiguredWaf('xss-v422-stable')"
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "priority": 1000,
+                                            "action": "deny(403)",
+                                            "match": {
+                                                "expr": {
+                                                    "expression": "origin.region_code != 'KW'"
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "priority": 2147483647,
+                                            "action": "allow",
+                                            "match": {
+                                                "versionedExpr": "SRC_IPS_V1",
+                                                "config": {"srcIpRanges": ["*"]},
+                                            },
+                                        },
+                                    ],
+                                }
+                            },
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            iam_path.write_text("[]", encoding="utf-8")
+            ma_path.write_text(
+                json.dumps(
+                    {
+                        "templates": [{"name": "t1"}],
+                        "floor_settings": [{"enableFloorSettingEnforcement": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            result = scan_gcp_project(
+                project_id="example-project",
+                mock_assets_path=str(assets_path),
+                mock_iam_path=str(iam_path),
+                mock_model_armor_path=str(ma_path),
+            )
+            prio_findings = [
+                f
+                for f in result["findings"]
+                if f["rule_id"] == "GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER"
+            ]
+            self.assertEqual(len(prio_findings), 2)
+            by_loc = {f["location"].split("/")[-1]: f for f in prio_findings}
+            self.assertEqual(by_loc["short-circuit-policy"]["severity"], "HIGH")
+            self.assertEqual(by_loc["preview-ordering-policy"]["severity"], "MEDIUM")
+
 
 if __name__ == "__main__":
     unittest.main()

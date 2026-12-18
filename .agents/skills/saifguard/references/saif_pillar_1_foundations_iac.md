@@ -11,6 +11,10 @@ Infrastructure supporting AI workloads must uphold the same baseline enterprise 
   * Check both `google_compute_backend_service` (global external ALB) and `google_compute_region_backend_service` (regional external `EXTERNAL_MANAGED` and **regional internal Application Load Balancer** `INTERNAL_MANAGED`) for `security_policy`.
   * Regional Internal Application Load Balancers (`INTERNAL_MANAGED`) support Cloud Armor L7 WAF (`evaluatePreconfiguredWaf`, CEL custom rules, IP/CIDR filtering, and rate limiting) via `google_compute_region_security_policy` (`type = "CLOUD_ARMOR"`) and `google_compute_region_security_policy_rule` in the same region. Note regional policy limits: geo/ASN matching, reCAPTCHA, Adaptive Protection, Threat Intelligence, Address Groups, and native SCC integration are global-only. (L4 passthrough `INTERNAL` NLBs do not support backend WAF policies.)
   * Require **OWASP ModSecurity CRS 4.22** via `evaluatePreconfiguredWaf('<rule>-v422-stable', {'sensitivity': 2})` (e.g., `sqli-v422-stable`, `xss-v422-stable`, `lfi-v422-stable`, `rfi-v422-stable`, `rce-v422-stable`, `methodenforcement-v422-stable`, `scannerdetection-v422-stable`, `protocolattack-v422-stable`, `php-v422-stable`, `sessionfixation-v422-stable`, `java-v422-stable`, `generic-v422-stable`). Avoid legacy CRS 3.0/3.3 (`-v30-*`, `-v33-*`, `evaluatePreconfiguredExpr`); Node.js rules use `generic-v422-stable` in CRS 4.22.
+  * **Rule Priority Evaluation Order (Critical)**: Cloud Armor evaluates rules in ascending numeric order (`0` highest -> `2147483647` default) and **stops on the first enforced match**. Inspect existing policy priorities before adding new rules and strictly follow this order:
+    1. **Explicit IP/CIDR/geo/threat-intel deny rules (`100–999`)** first, so unauthorized sources are dropped before L7 WAF evaluation or preview logging.
+    2. **Preconfigured OWASP CRS 4.22 WAF and L7 CEL deny rules (`1000–4999`)** next; place `preview = true` rules *after* enforced IP/geo deny rules so load balancer logs do not record preview matches on already-blocked traffic.
+    3. **Rate-limiting (`throttle` / `rate_based_ban`) rules (`5000+`, near the bottom)** last, just above a default-allow (`2147483647`) rule. Because `conform_action = "allow"` is the only supported conform action, placing a broad rate-limiting rule ahead of WAF/deny rules (or using `src_ip_ranges = ["*"]` inside a default-deny policy) **short-circuits** evaluation and bypasses all lower-priority deny and WAF rules.
 * **Remediation**:
 ```hcl
 # Global External ALB policy
@@ -30,7 +34,7 @@ resource "google_compute_security_policy" "ai_armor_policy" {
 
   rule {
     action   = "rate_based_ban"
-    priority = "100"
+    priority = 5000
     match {
       versioned_expr = "SRC_IPS_V1"
       config {
@@ -45,6 +49,19 @@ resource "google_compute_security_policy" "ai_armor_policy" {
         interval_sec = 60
       }
     }
+    description = "Rate limit after WAF evaluation (conform_action=allow short-circuits lower rules)"
+  }
+
+  rule {
+    action   = "allow"
+    priority = 2147483647
+    match {
+      versioned_expr = "SRC_IPS_V1"
+      config {
+        src_ip_ranges = ["*"]
+      }
+    }
+    description = "Default rule"
   }
 }
 

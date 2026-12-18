@@ -185,6 +185,190 @@ class TestSAIFScanner(unittest.TestCase):
                     "google_compute_region_security_policy", finding.remediation
                 )
 
+    def test_terraform_cloud_armor_priority_ordering_bugs_flagged(self):
+        with tempfile.TemporaryDirectory(prefix="saif_ca_prio_") as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "priority_bugs.tf").write_text(
+                textwrap.dedent("""\
+                    resource "google_compute_security_policy" "bad_rate_limit_order" {
+                      name = "bad-rate-limit-order"
+
+                      rule {
+                        action   = "rate_based_ban"
+                        priority = 900
+                        match {
+                          versioned_expr = "SRC_IPS_V1"
+                          config {
+                            src_ip_ranges = ["*"]
+                          }
+                        }
+                        rate_limit_options {
+                          conform_action = "allow"
+                          exceed_action  = "deny(429)"
+                          rate_limit_threshold {
+                            count        = 100
+                            interval_sec = 60
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1000
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('sqli-v422-stable', {'sensitivity': 2})"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "allow"
+                        priority = 2147483647
+                        match {
+                          versioned_expr = "SRC_IPS_V1"
+                          config {
+                            src_ip_ranges = ["*"]
+                          }
+                        }
+                      }
+                    }
+
+                    resource "google_compute_security_policy" "preview_before_deny" {
+                      name = "preview-before-deny"
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 900
+                        preview  = true
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('xss-v422-stable', {'sensitivity': 2})"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1000
+                        match {
+                          expr {
+                            expression = "origin.region_code != 'KW'"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "allow"
+                        priority = 2147483647
+                        match {
+                          versioned_expr = "SRC_IPS_V1"
+                          config {
+                            src_ip_ranges = ["*"]
+                          }
+                        }
+                      }
+                    }
+
+                    resource "google_compute_security_policy" "compliant_order" {
+                      name = "compliant-order"
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 500
+                        match {
+                          expr {
+                            expression = "origin.region_code != 'KW'"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1000
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('sqli-v422-stable', {'sensitivity': 2})"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 2000
+                        preview  = true
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('xss-v422-stable', {'sensitivity': 2})"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "rate_based_ban"
+                        priority = 5000
+                        match {
+                          versioned_expr = "SRC_IPS_V1"
+                          config {
+                            src_ip_ranges = ["*"]
+                          }
+                        }
+                        rate_limit_options {
+                          conform_action = "allow"
+                          exceed_action  = "deny(429)"
+                          rate_limit_threshold {
+                            count        = 100
+                            interval_sec = 60
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "allow"
+                        priority = 2147483647
+                        match {
+                          versioned_expr = "SRC_IPS_V1"
+                          config {
+                            src_ip_ranges = ["*"]
+                          }
+                        }
+                      }
+                    }
+                """),
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            findings = scanner.scan()
+            prio_findings = [
+                f for f in findings if f.rule_id == "TF_CLOUD_ARMOR_RULE_PRIORITY_ORDER"
+            ]
+            self.assertEqual(len(prio_findings), 2)
+            by_snippet = {f.snippet: f for f in prio_findings}
+            self.assertIn(
+                'resource "google_compute_security_policy" "bad_rate_limit_order"',
+                by_snippet,
+            )
+            self.assertEqual(
+                by_snippet[
+                    'resource "google_compute_security_policy" "bad_rate_limit_order"'
+                ].severity,
+                "HIGH",
+            )
+            self.assertIn(
+                'resource "google_compute_security_policy" "preview_before_deny"',
+                by_snippet,
+            )
+            self.assertEqual(
+                by_snippet[
+                    'resource "google_compute_security_policy" "preview_before_deny"'
+                ].severity,
+                "MEDIUM",
+            )
+            self.assertNotIn(
+                'resource "google_compute_security_policy" "compliant_order"',
+                by_snippet,
+            )
+
     def test_terraform_iam_overprivileged(self):
         tf_file = self.fixtures_dir / "terraform" / "iam_editor_binding.tf"
         scanner = SAIFScanner(self.fixtures_dir)

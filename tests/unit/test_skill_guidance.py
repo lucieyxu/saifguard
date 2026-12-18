@@ -40,6 +40,22 @@ class TestSkillGuidance(unittest.TestCase):
         self.assertIn("INTERNAL_MANAGED", gcp_ref)
         self.assertIn("region", gcp_ref.lower())
 
+    def test_cloud_armor_rule_priority_ordering_prevents_bypass_and_log_noise(
+        self,
+    ) -> None:
+        pillar1 = (REFS_DIR / "saif_pillar_1_foundations_iac.md").read_text(
+            encoding="utf-8"
+        )
+        # Ensure the buggy priority 100 rate_based_ban before WAF 1000 is gone
+        self.assertNotIn('priority = "100"', pillar1)
+        self.assertIn("conform_action", pillar1)
+        self.assertIn("short-circuit", pillar1.lower())
+        self.assertIn("preview", pillar1.lower())
+        # Verify rate_based_ban priority in example is numerically greater than WAF rule priority
+        waf_idx = pillar1.index("sqli-v422-stable")
+        rl_idx = pillar1.index('action   = "rate_based_ban"')
+        self.assertLess(waf_idx, rl_idx)
+
 
 if __name__ == "__main__":
     unittest.main()
