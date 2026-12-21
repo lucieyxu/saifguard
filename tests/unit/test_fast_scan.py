@@ -697,6 +697,91 @@ class TestSAIFScanner(unittest.TestCase):
             self.assertIn("capturing", combined.lower())
             self.assertIn("lookaround", combined.lower())
 
+    def test_terraform_cloud_armor_re2_edge_cases_posix_backrefs_js_delimiters(
+        self,
+    ):
+        with tempfile.TemporaryDirectory(prefix="saif_ca_re2_edge_") as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "re2_edge.tf").write_text(
+                textwrap.dedent("""\
+                    resource "google_compute_security_policy" "re2_edge_cases" {
+                      name = "re2-edge-cases"
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1000
+                        match {
+                          expr {
+                            expression = "request.path.matches('^[[:alpha:]()]+/[[:digit:]()]+$')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1010
+                        match {
+                          expr {
+                            expression = "request.path.matches('/admin/')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1020
+                        match {
+                          expr {
+                            expression = "request.path.matches('(?:a)\\\\1.*\\\\2')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1030
+                        match {
+                          expr {
+                            expression = "request.path.matches('/^\\\\/admin/i')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1040
+                        match {
+                          expr {
+                            expression = "request.path.matches('/\\\\.php$/')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1050
+                        match {
+                          expr {
+                            expression = "request.path.matches('/v1\\\\/admin/')"
+                          }
+                        }
+                      }
+                    }
+                """),
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            findings = scanner.scan()
+            re2_findings = [
+                f for f in findings if f.rule_id == "TF_CLOUD_ARMOR_INVALID_REGEX"
+            ]
+            # 1000 (POSIX class) and 1010 ('/admin/') are valid; 1020, 1030, 1040, 1050 are invalid
+            self.assertEqual(len(re2_findings), 4)
+            backref_f = [f for f in re2_findings if "\\1" in f.snippet][0]
+            self.assertEqual(backref_f.message.count("backreferences"), 1)
+            js_findings = [f for f in re2_findings if "delimiter" in f.message.lower()]
+            self.assertEqual(len(js_findings), 3)
+
     def test_terraform_cloud_armor_verbose_logging_flagged_as_low(self):
         with tempfile.TemporaryDirectory(prefix="saif_ca_log_") as tmp_dir:
             root = Path(tmp_dir)

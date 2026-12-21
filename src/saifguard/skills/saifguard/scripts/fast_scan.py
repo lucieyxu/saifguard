@@ -119,6 +119,16 @@ CLOUD_ARMOR_MATCHES_RE = re.compile(
 )
 
 RE2_FLAG_GROUP_RE = re.compile(r"^[imsU]+(?:-[imsU]+)?[:)]|^-[imsU]+[:)]")
+JS_REGEX_DELIMITER_RE = re.compile(r"^/(?P<body>.+)/(?P<flags>[gimsuy]*)$")
+
+
+def _looks_like_js_delimited_regex(pattern: str) -> bool:
+  """Return True when pattern uses JavaScript `/.../` regex delimiters rather than a plain path regex."""
+  m = JS_REGEX_DELIMITER_RE.match(pattern)
+  if not m:
+    return False
+  body = m.group("body")
+  return body.startswith("^") or body.endswith("$") or r"\/" in body
 
 
 def _unescape_hcl_and_cel_pattern(
@@ -134,8 +144,13 @@ def _unescape_hcl_and_cel_pattern(
 
 
 def _find_cloud_armor_regex_issues(pattern: str) -> list[str]:
-  """Inspect an RE2 pattern for constructs rejected by Cloud Armor (capturing groups, lookarounds, backrefs)."""
+  """Inspect an RE2 pattern for constructs rejected by Cloud Armor (capturing groups, lookarounds, backrefs, JS delimiters)."""
   issues: list[str] = []
+  if _looks_like_js_delimited_regex(pattern):
+    issues.append(
+        "JavaScript-style `/.../` regex delimiters are invalid in Cloud Armor"
+        " RE2 (omit outer slashes and use inline flags like `(?i)`)"
+    )
   in_char_class = False
   i = 0
   n = len(pattern)
@@ -143,11 +158,19 @@ def _find_cloud_armor_regex_issues(pattern: str) -> list[str]:
     ch = pattern[i]
     if ch == "\\":
       if not in_char_class and i + 1 < n and pattern[i + 1] in "123456789":
-        if "backreferences" not in issues:
-          issues.append("backreferences (\\1-\\9) are unsupported by RE2")
+        msg = "backreferences (\\1-\\9) are unsupported by RE2"
+        if msg not in issues:
+          issues.append(msg)
       i += 2
       continue
     if in_char_class:
+      # Handle POSIX bracket expressions like [:alpha:], [.ch.], [=a=] inside [...].
+      if ch == "[" and i + 1 < n and pattern[i + 1] in (":", ".", "="):
+        delim = pattern[i + 1]
+        close_idx = pattern.find(f"{delim}]", i + 2)
+        if close_idx != -1:
+          i = close_idx + 2
+          continue
       if ch == "]":
         in_char_class = False
       i += 1
