@@ -28,8 +28,14 @@ class TestSAIFScanner(unittest.TestCase):
         tf_file = self.fixtures_dir / "terraform" / "lb_no_cloud_armor.tf"
         scanner = SAIFScanner(self.fixtures_dir)
         scanner.scan_terraform(tf_file)
-        rule_ids = [f.rule_id for f in scanner.findings]
-        self.assertIn("TF_CLOUD_ARMOR_MISSING", rule_ids)
+        armor_findings = [
+            f for f in scanner.findings if f.rule_id == "TF_CLOUD_ARMOR_MISSING"
+        ]
+        self.assertTrue(armor_findings)
+        self.assertEqual(
+            armor_findings[0].owasp_category,
+            "LLM04: Model Denial of Service / WAF",
+        )
 
     def test_terraform_cloud_armor_outdated_crs_flagged(self):
         with tempfile.TemporaryDirectory(prefix="saif_ca_crs_") as tmp_dir:
@@ -71,6 +77,26 @@ class TestSAIFScanner(unittest.TestCase):
 
                       rule {
                         action   = "deny(403)"
+                        priority = 1025
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredExpr('sqli-v422-stable')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1026
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredExpr('cve-canary')"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
                         priority = 1030
                         match {
                           expr {
@@ -91,7 +117,7 @@ class TestSAIFScanner(unittest.TestCase):
                     }
 
                     resource "google_compute_region_security_policy_rule" "regional_legacy" {
-                      region          = "me-central2"
+                      region          = "europe-west1"
                       security_policy = "internal-waf"
                       priority        = 1000
                       action          = "deny(403)"
@@ -109,7 +135,12 @@ class TestSAIFScanner(unittest.TestCase):
             crs_findings = [
                 f for f in findings if f.rule_id == "TF_CLOUD_ARMOR_OUTDATED_CRS"
             ]
-            self.assertEqual(len(crs_findings), 4)
+            self.assertEqual(len(crs_findings), 6)
+            for finding in crs_findings:
+                self.assertEqual(
+                    finding.owasp_category,
+                    "LLM04: Model Denial of Service / WAF",
+                )
             combined_msgs = "\n".join(
                 f.message + " " + f.remediation for f in crs_findings
             )
@@ -117,6 +148,8 @@ class TestSAIFScanner(unittest.TestCase):
             self.assertIn("xss-stable", combined_msgs)
             self.assertIn("rce-v30-stable", combined_msgs)
             self.assertIn("nodejs-v33-stable", combined_msgs)
+            self.assertIn("cve-canary", combined_msgs)
+            self.assertIn("evaluatePreconfiguredWaf('cve-canary')", combined_msgs)
             self.assertIn("v422-stable", combined_msgs)
             self.assertIn("generic-v422-stable", combined_msgs)
             self.assertNotIn("sourceiplist-fastly", combined_msgs)

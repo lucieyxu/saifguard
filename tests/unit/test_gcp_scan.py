@@ -300,7 +300,20 @@ class TestGCPProjectScanner(unittest.TestCase):
                                             "action": "deny(403)",
                                             "match": {
                                                 "expr": {
-                                                    "expression": "evaluatePreconfiguredWaf('sqli-v33-stable')"
+                                                    "expression": (
+                                                        "request.path.startsWith('/api') &&"
+                                                        " (evaluatePreconfiguredWaf('sqli-v33-stable', {'sensitivity': 2, 'opt_out_rule_ids': ['owasp-crs-v030301-id942100-sqli']})"
+                                                        " || evaluatePreconfiguredExpr('xss-v33-stable'))"
+                                                    )
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "priority": 1005,
+                                            "action": "deny(403)",
+                                            "match": {
+                                                "expr": {
+                                                    "expression": "evaluatePreconfiguredExpr('cve-canary')"
                                                 }
                                             },
                                         },
@@ -319,8 +332,8 @@ class TestGCPProjectScanner(unittest.TestCase):
                         },
                         {
                             "assetType": "compute.googleapis.com/SecurityPolicy",
-                            "name": "//compute.googleapis.com/projects/example-project/regions/me-central2/securityPolicies/regional-old-waf",
-                            "location": "me-central2",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/europe-west1/securityPolicies/regional-old-waf",
+                            "location": "europe-west1",
                             "resource": {
                                 "data": {
                                     "name": "regional-old-waf",
@@ -364,19 +377,46 @@ class TestGCPProjectScanner(unittest.TestCase):
                 for f in result["findings"]
                 if f["rule_id"] == "GCP_CLOUD_ARMOR_OUTDATED_CRS"
             ]
-            self.assertEqual(len(crs_findings), 2)
-            global_f = [
+            # Compound rule 1000 emits ONE finding (not two), plus rule 1005 (legacy fn), plus regional rule 1000
+            self.assertEqual(len(crs_findings), 3)
+            global_1000 = [
                 f
                 for f in crs_findings
-                if "old-waf" in f["location"] and "regional" not in f["location"]
+                if "old-waf" in f["location"]
+                and "regional" not in f["location"]
+                and "priority 1000" in f["description"]
+            ][0]
+            global_1005 = [
+                f
+                for f in crs_findings
+                if "old-waf" in f["location"] and "priority 1005" in f["description"]
             ][0]
             regional_f = [
                 f for f in crs_findings if "regional-old-waf" in f["location"]
             ][0]
-            self.assertIn("sqli-v422-stable", global_f["remediation"])
-            self.assertIn("--global", global_f["remediation"])
-            self.assertIn("rce-v422-stable", regional_f["remediation"])
-            self.assertIn("--region=me-central2", regional_f["remediation"])
+            self.assertIn(
+                "request.path.startsWith('/api') &&",
+                global_1000["remediation"],
+            )
+            self.assertIn(
+                "evaluatePreconfiguredWaf('sqli-v422-stable'",
+                global_1000["remediation"],
+            )
+            self.assertIn(
+                "evaluatePreconfiguredWaf('xss-v422-stable')",
+                global_1000["remediation"],
+            )
+            self.assertIn("opt_out_rule_ids", global_1000["remediation"])
+            self.assertNotIn("--global", global_1000["remediation"])
+            self.assertIn(
+                "evaluatePreconfiguredWaf('cve-canary')",
+                global_1005["remediation"],
+            )
+            self.assertIn(
+                "evaluatePreconfiguredWaf('rce-v422-stable')",
+                regional_f["remediation"],
+            )
+            self.assertIn("--region=europe-west1", regional_f["remediation"])
 
     def test_gcp_scan_flags_internal_alb_without_cloud_armor_using_regional_cmd(
         self,

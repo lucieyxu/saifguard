@@ -612,7 +612,7 @@ class SAIFScanner:
                       rule_id="TF_CLOUD_ARMOR_MISSING",
                       severity="HIGH",
                       saif_pillar="Pillar 1: Strong Foundations",
-                      owasp_category="LLM05: Improper Output Handling",
+                      owasp_category="LLM04: Model Denial of Service / WAF",
                       file_path=str(file_path.relative_to(self.root_dir)),
                       line_number=line_no,
                       message=(
@@ -789,31 +789,46 @@ class SAIFScanner:
         fn_name = match.group("fn")
         rule_name = match.group("rule")
         replacement = _recommended_crs_422_rule(rule_name)
-        if not replacement:
+        is_legacy_fn = fn_name == "evaluatePreconfiguredExpr"
+        if not replacement and not is_legacy_fn:
           continue
         if self.is_rule_suppressed(
             "TF_CLOUD_ARMOR_OUTDATED_CRS", file_path, cur_line, all_lines
         ):
           continue
+        target_rule = replacement or rule_name
+        if replacement:
+          msg = (
+              f"Cloud Armor resource '{res_type}.{res_name}' uses"
+              f" outdated OWASP CRS rule '{rule_name}' via"
+              f" `{fn_name}` instead of OWASP CRS 4.22."
+          )
+          rem = (
+              "Migrate to OWASP CRS 4.22 using"
+              f" `evaluatePreconfiguredWaf('{target_rule}',"
+              " {'sensitivity': 2})`."
+          )
+        else:
+          msg = (
+              f"Cloud Armor resource '{res_type}.{res_name}' uses"
+              f" legacy `evaluatePreconfiguredExpr('{rule_name}')`"
+              " instead of `evaluatePreconfiguredWaf()`."
+          )
+          rem = (
+              "Replace legacy `evaluatePreconfiguredExpr` with"
+              f" `evaluatePreconfiguredWaf('{target_rule}')`."
+          )
         self._record_finding(
             Finding(
                 rule_id="TF_CLOUD_ARMOR_OUTDATED_CRS",
                 severity="MEDIUM",
                 saif_pillar="Pillar 1: Strong Foundations",
-                owasp_category="LLM05: Improper Output Handling",
+                owasp_category="LLM04: Model Denial of Service / WAF",
                 file_path=str(file_path.relative_to(self.root_dir)),
                 line_number=cur_line,
-                message=(
-                    f"Cloud Armor resource '{res_type}.{res_name}' uses"
-                    f" outdated OWASP CRS rule '{rule_name}' via"
-                    f" `{fn_name}` instead of OWASP CRS 4.22."
-                ),
+                message=msg,
                 snippet=raw_line.strip(),
-                remediation=(
-                    "Migrate to OWASP CRS 4.22 using"
-                    f" `evaluatePreconfiguredWaf('{replacement}',"
-                    " {'sensitivity': 2})`."
-                ),
+                remediation=rem,
             )
         )
 

@@ -112,7 +112,7 @@ STRIP_METADATA_KEYS = {
 }
 
 CLOUD_ARMOR_PRECONFIGURED_RE = re.compile(
-    r"""(?P<fn>evaluatePreconfigured(?:Waf|Expr))\(\s*['"](?P<rule>[^'"]+)['"]"""
+    r"""(?P<fn>evaluatePreconfigured(?:Waf|Expr))\(\s*(?P<quote>['"])(?P<rule>[^'"]+)(?P=quote)"""
 )
 
 OWASP_CRS_OUTDATED_RULE_RE = re.compile(
@@ -132,6 +132,34 @@ def _recommended_crs_422_rule(rule_name: str) -> str | None:
   if category == "nodejs":
     return "generic-v422-stable"
   return f"{category}-v422-stable"
+
+
+def _upgrade_cloud_armor_waf_expression(
+    expr_text: str,
+) -> tuple[str, list[str]]:
+  """Rewrite outdated CRS rule names and legacy evaluatePreconfiguredExpr calls in-place."""
+  issues: list[str] = []
+
+  def _replace(match: re.Match[str]) -> str:
+    fn_name = match.group("fn")
+    quote = match.group("quote")
+    rule_name = match.group("rule")
+    replacement = _recommended_crs_422_rule(rule_name)
+    is_legacy_fn = fn_name == "evaluatePreconfiguredExpr"
+    if not replacement and not is_legacy_fn:
+      return match.group(0)
+    target_rule = replacement or rule_name
+    if replacement:
+      issues.append(f"'{rule_name}' -> '{target_rule}'")
+    else:
+      issues.append(
+          f"legacy `evaluatePreconfiguredExpr('{rule_name}')` ->"
+          f" `evaluatePreconfiguredWaf('{target_rule}')`"
+      )
+    return f"evaluatePreconfiguredWaf({quote}{target_rule}{quote}"
+
+  upgraded = CLOUD_ARMOR_PRECONFIGURED_RE.sub(_replace, expr_text)
+  return upgraded, issues
 
 
 def _extract_compute_region(resource_name: str, location: str) -> str | None:
@@ -754,7 +782,7 @@ class GCPProjectScanner:
       if asset_type == "compute.googleapis.com/SecurityPolicy":
         policy_name = inner.get("name") or res_name.split("/")[-1]
         region = _extract_compute_region(res_name, location)
-        scope_flag = f"--region={region}" if region else "--global"
+        region_flag_part = f" --region={region}" if region else ""
         raw_rules = [
             r for r in (inner.get("rules", []) or []) if isinstance(r, dict)
         ]
@@ -765,41 +793,42 @@ class GCPProjectScanner:
           if not isinstance(expr_text, str) or not expr_text:
             continue
           priority = rule.get("priority", 1000)
-          for match in CLOUD_ARMOR_PRECONFIGURED_RE.finditer(expr_text):
-            rule_name = match.group("rule")
-            replacement = _recommended_crs_422_rule(rule_name)
-            if not replacement:
-              continue
-            alerts.append("GCP_CLOUD_ARMOR_OUTDATED_CRS")
-            self.findings.append(
-                SAIFFinding(
-                    rule_id="GCP_CLOUD_ARMOR_OUTDATED_CRS",
-                    severity="MEDIUM",
-                    saif_pillar="Pillar 1: Strong Foundations",
-                    owasp_category="LLM04: Model Denial of Service / WAF",
-                    category="Network & WAF",
-                    title=(
-                        "Cloud Armor Policy Uses Outdated OWASP CRS Preconfigured"
-                        " WAF Rule"
-                    ),
-                    description=(
-                        f"Security policy '{policy_name}' rule priority"
-                        f" {priority} uses outdated OWASP CRS rule"
-                        f" '{rule_name}' instead of OWASP CRS 4.22."
-                    ),
-                    remediation=(
-                        "Upgrade the rule expression to OWASP CRS 4.22"
-                        " (`-v422-stable`):\n```bash\ngcloud compute"
-                        f" security-policies rules update {priority}"
-                        f" --security-policy={policy_name} {scope_flag}"
-                        f" --expression=\"evaluatePreconfiguredWaf('{replacement}',"
-                        " {'sensitivity': 2})\""
-                        f" --project={self.project_id}\n```"
-                    ),
-                    location=res_name,
-                    url=console_url,
-                )
-            )
+          upgraded_expr, crs_issues = _upgrade_cloud_armor_waf_expression(
+              expr_text
+          )
+          if not crs_issues:
+            continue
+          alerts.append("GCP_CLOUD_ARMOR_OUTDATED_CRS")
+          escaped_expr = upgraded_expr.replace('"', '\\"')
+          self.findings.append(
+              SAIFFinding(
+                  rule_id="GCP_CLOUD_ARMOR_OUTDATED_CRS",
+                  severity="MEDIUM",
+                  saif_pillar="Pillar 1: Strong Foundations",
+                  owasp_category="LLM04: Model Denial of Service / WAF",
+                  category="Network & WAF",
+                  title=(
+                      "Cloud Armor Policy Uses Outdated OWASP CRS or Legacy"
+                      " Preconfigured WAF Expression"
+                  ),
+                  description=(
+                      f"Security policy '{policy_name}' rule priority"
+                      f" {priority} uses outdated OWASP CRS / legacy"
+                      f" expression(s): {', '.join(crs_issues)}."
+                  ),
+                  remediation=(
+                      "Upgrade the rule expression in-place to OWASP CRS 4.22"
+                      " (`evaluatePreconfiguredWaf`)"
+                      " while preserving existing conditions:\n```bash\ngcloud"
+                      f" compute security-policies rules update {priority}"
+                      f" --security-policy={policy_name}{region_flag_part}"
+                      f' --expression="{escaped_expr}"'
+                      f" --project={self.project_id}\n```"
+                  ),
+                  location=res_name,
+                  url=console_url,
+              )
+          )
 
         # Rule 1c: GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER
         enforced_denies: list[int] = []
@@ -851,8 +880,8 @@ class GCPProjectScanner:
                             " higher priority (e.g., 5000+) after all deny/WAF"
                             " rules using `gcloud compute security-policies"
                             f" rules create 5000 --security-policy={policy_name}"
-                            f" {scope_flag} --project={self.project_id}` and"
-                            f" delete priority {prio}."
+                            f"{region_flag_part} --project={self.project_id}`"
+                            f" and delete priority {prio}."
                         ),
                         location=res_name,
                         url=console_url,
@@ -926,7 +955,7 @@ class GCPProjectScanner:
                       " `VERBOSE` only during active rule"
                       " tuning:\n```bash\ngcloud compute security-policies"
                       f" update {policy_name} --log-level=NORMAL"
-                      f"{' ' + scope_flag if region else ''}"
+                      f"{region_flag_part}"
                       f" --project={self.project_id}\n```"
                   ),
                   location=res_name,
