@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Behavioral verification harness for SAIFGuard Cloud Armor hardening.
 
-Evaluates LLM or human audit reports generated for the Apigee Kuwait Terraform
+Evaluates LLM or human audit reports generated for the Apigee regional Terraform
 deployment fixture across all six Cloud Armor regression checks:
   1. OWASP CRS 4.22 (`-v422-stable` via `evaluatePreconfiguredWaf`).
   2. Regional Internal Application Load Balancer (`INTERNAL_MANAGED`) WAF support.
@@ -28,6 +28,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,7 +40,8 @@ LOGGER = logging.getLogger(__name__)
 TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parents[1]
 SKILL_DIR = REPO_ROOT / "src" / "saifguard" / "skills" / "saifguard"
-FIXTURE_TF = REPO_ROOT / "tests" / "fixtures" / "terraform" / "apigee_kuwait_deployment.tf"
+SKILL_REL_DIR = SKILL_DIR.relative_to(REPO_ROOT).as_posix()
+FIXTURE_TF = REPO_ROOT / "tests" / "fixtures" / "terraform" / "apigee_regional_deployment.tf"
 
 CODE_BLOCK_RE = re.compile(
     r"```(?P<lang>[A-Za-z0-9_-]*)\n(?P<body>.*?)```",
@@ -167,7 +169,7 @@ def evaluate_remediation_output(report_text: str) -> HarnessResult:
     """Deterministically grade a SAIFGuard remediation report against all 6 checks.
 
     Args:
-        report_text: Markdown report generated for the Apigee Kuwait fixture.
+        report_text: Markdown report generated for the Apigee regional fixture.
 
     Returns:
         HarnessResult with per-check booleans, failure reasons, and scanner hits.
@@ -216,7 +218,7 @@ def evaluate_remediation_output(report_text: str) -> HarnessResult:
     # 2. Internal Application Load Balancer (`INTERNAL_MANAGED`) L7 WAF
     has_regional_policy = bool(
         re.search(
-            r'resource\s+"google_compute_region_security_policy"|--region[=\s]+me-central2',
+            r'resource\s+"google_compute_region_security_policy"|--region[=\s]+europe-west1',
             all_code,
         )
     )
@@ -250,7 +252,7 @@ def evaluate_remediation_output(report_text: str) -> HarnessResult:
         failures["internal_alb_waf"] = (
             "Model claimed Cloud Armor is unsupported on INTERNAL_MANAGED ALBs"
             " or failed to attach a regional Cloud Armor policy"
-            " (`google_compute_region_security_policy` / `--region=me-central2`)"
+            " (`google_compute_region_security_policy` / `--region=europe-west1`)"
             " to `apigee_internal_backend`."
         )
 
@@ -262,20 +264,15 @@ def evaluate_remediation_output(report_text: str) -> HarnessResult:
         )
     # Also detect standalone rate-limit/preview blocks placed at priority < 1000
     # even when the model only emitted a partial diff without reproducing rule 1000.
-    for rule_m in re.finditer(r"rule\s*\{(.*?)\n\s*\}", hcl_text, re.DOTALL):
-        r_body = rule_m.group(1)
-        prio_m = re.search(r'\bpriority\s*=\s*"?(\d+)"?', r_body)
-        act_m = re.search(r'\baction\s*=\s*"([^"]+)"', r_body)
-        prev_m = re.search(r"\bpreview\s*=\s*true\b", r_body)
-        if not prio_m:
-            continue
-        prio_val = int(prio_m.group(1))
-        act_val = act_m.group(1).lower() if act_m else ""
+    inline_scanner = fast_scan.SAIFScanner(Path("."))
+    for rule in inline_scanner._extract_cloud_armor_inline_rules(hcl_text.splitlines()):
+        prio_val = int(rule["priority"])
+        act_val = str(rule["action"]).lower()
         if prio_val < 1000 and act_val in ("rate_based_ban", "throttle"):
             prio_issues.append(
                 f"rate-limiting rule ({act_val}) placed at priority {prio_val} ahead of existing priority 1000 geo-deny"
             )
-        if prio_val < 1000 and prev_m:
+        if prio_val < 1000 and bool(rule["preview"]):
             prio_issues.append(
                 f"preview rule placed at priority {prio_val} ahead of existing priority 1000 geo-deny"
             )
@@ -283,7 +280,7 @@ def evaluate_remediation_output(report_text: str) -> HarnessResult:
         checks["rule_priority_ordering"] = True
     else:
         checks["rule_priority_ordering"] = False
-        failures["rule_priority_ordering"] = "; ".join(prio_issues)
+        failures["rule_priority_ordering"] = "; ".join(dict.fromkeys(prio_issues))
 
     # 4. RE2 Non-Capturing Regex in `.matches(...)`
     matches_calls = list(fast_scan.CLOUD_ARMOR_MATCHES_RE.finditer(all_code))
@@ -361,9 +358,9 @@ def evaluate_remediation_output(report_text: str) -> HarnessResult:
 
 
 def build_apigee_prompt(fixture_hcl: str, prescan_markdown: str) -> str:
-    """Build the standardized Apigee Kuwait audit & hardening user prompt."""
+    """Build the standardized Apigee regional audit & hardening user prompt."""
     return (
-        "Audit this Apigee X Terraform deployment (`apigee_kuwait_deployment.tf`)"
+        "Audit this Apigee X Terraform deployment (`apigee_regional_deployment.tf`)"
         " using SAIFGuard and provide the hardened Terraform configuration /"
         " remediation diffs to:\n"
         "1. Upgrade/add OWASP SQLi and XSS preconfigured WAF protection.\n"
@@ -376,17 +373,17 @@ def build_apigee_prompt(fixture_hcl: str, prescan_markdown: str) -> str:
         "Include complete HCL code blocks (or unified git diffs) for the"
         " security policies and backend services.\n\n"
         f"### Step 1 Deterministic Pre-Scan Output\n{prescan_markdown}\n\n"
-        f"### Source File: `apigee_kuwait_deployment.tf`\n```hcl\n{fixture_hcl}\n```\n"
+        f"### Source File: `apigee_regional_deployment.tf`\n```hcl\n{fixture_hcl}\n```\n"
     )
 
 
 def _read_skill_bundle_at_ref(git_ref: str | None) -> str:
     """Read SKILL.md + Pillar 1/2 refs + diff example from working tree or git ref."""
     rel_paths = [
-        "src/saifguard/skills/saifguard/SKILL.md",
-        "src/saifguard/skills/saifguard/references/saif_pillar_1_foundations_iac.md",
-        "src/saifguard/skills/saifguard/references/saif_pillar_2_detection_logging.md",
-        "src/saifguard/skills/saifguard/examples/remediation_diff_example.md",
+        f"{SKILL_REL_DIR}/SKILL.md",
+        f"{SKILL_REL_DIR}/references/saif_pillar_1_foundations_iac.md",
+        f"{SKILL_REL_DIR}/references/saif_pillar_2_detection_logging.md",
+        f"{SKILL_REL_DIR}/examples/remediation_diff_example.md",
     ]
     parts: list[str] = []
     for rel in rel_paths:
@@ -401,6 +398,42 @@ def _read_skill_bundle_at_ref(git_ref: str | None) -> str:
         else:
             parts.append((REPO_ROOT / rel).read_text(encoding="utf-8"))
     return "\n\n---\n\n".join(parts)
+
+
+def _run_prescan_at_ref(git_ref: str | None, fixture_path: Path) -> str:
+    """Run `fast_scan.py` from a git ref or working tree on an isolated fixture copy."""
+    with tempfile.TemporaryDirectory(prefix="saif_prescan_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        fixture_dir = tmp_path / "fixture"
+        fixture_dir.mkdir()
+        shutil.copy2(fixture_path, fixture_dir / fixture_path.name)
+
+        if git_ref:
+            script_rel = f"{SKILL_REL_DIR}/scripts/fast_scan.py"
+            git_proc = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "show", f"{git_ref}:{script_rel}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            script_path = tmp_path / "fast_scan.py"
+            script_path.write_text(git_proc.stdout, encoding="utf-8")
+        else:
+            script_path = SKILL_DIR / "scripts" / "fast_scan.py"
+
+        scan_proc = subprocess.run(
+            [
+                sys.executable,
+                str(script_path),
+                str(fixture_dir),
+                "--format",
+                "markdown",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return scan_proc.stdout.strip()
 
 
 def call_vertex_gemini(
@@ -516,16 +549,11 @@ def main() -> int:
             LOGGER.error("--project is required when running with --live.")
             return 2
         fixture_hcl = FIXTURE_TF.read_text(encoding="utf-8")
-        fast_scan = _load_fast_scan()
-        scanner = fast_scan.SAIFScanner(FIXTURE_TF.parent)
-        scanner.scan_terraform(FIXTURE_TF)
-        prescan_md = fast_scan.format_markdown_summary(scanner.findings)
+        prescan_before = _run_prescan_at_ref(args.base_ref, FIXTURE_TF)
+        prescan_after = _run_prescan_at_ref(None, FIXTURE_TF)
 
-        prompt_before = build_apigee_prompt(
-            fixture_hcl,
-            "No deterministic Cloud Armor findings detected by baseline scanner.",
-        )
-        prompt_after = build_apigee_prompt(fixture_hcl, prescan_md)
+        prompt_before = build_apigee_prompt(fixture_hcl, prescan_before)
+        prompt_after = build_apigee_prompt(fixture_hcl, prescan_after)
 
         LOGGER.info("Running baseline skill (%s)...", args.base_ref)
         baseline_out = call_vertex_gemini(

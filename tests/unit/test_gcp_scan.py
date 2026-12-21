@@ -600,7 +600,7 @@ class TestGCPProjectScanner(unittest.TestCase):
                                             "action": "deny(403)",
                                             "match": {
                                                 "expr": {
-                                                    "expression": "origin.region_code != 'KW'"
+                                                    "expression": "origin.region_code != 'US'"
                                                 }
                                             },
                                         },

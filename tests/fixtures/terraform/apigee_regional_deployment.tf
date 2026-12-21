@@ -1,15 +1,15 @@
 # Realistic Apigee X deployment scenario (external + regional internal ALB).
 
 resource "google_compute_security_policy" "apigee_ext_policy" {
-  name = "apigee-kuwait-ext-policy"
+  name = "apigee-ext-policy"
 
   rule {
     action      = "deny(403)"
     priority    = 1000
-    description = "Restrict access to Kuwait geography"
+    description = "Restrict access to US geography"
     match {
       expr {
-        expression = "origin.region_code != 'KW'"
+        expression = "origin.region_code != 'US'"
       }
     }
   }
@@ -46,7 +46,7 @@ resource "google_compute_backend_service" "apigee_ext_backend" {
 
 resource "google_compute_region_backend_service" "apigee_internal_backend" {
   name                  = "apigee-internal-backend"
-  region                = "me-central2"
+  region                = "europe-west1"
   load_balancing_scheme = "INTERNAL_MANAGED"
   protocol              = "HTTPS"
 }

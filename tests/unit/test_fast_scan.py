@@ -161,21 +161,21 @@ class TestSAIFScanner(unittest.TestCase):
                 textwrap.dedent("""\
                     resource "google_compute_region_backend_service" "apigee_internal_alb" {
                       name                  = "apigee-internal-alb"
-                      region                = "me-central2"
+                      region                = "europe-west1"
                       load_balancing_scheme = "INTERNAL_MANAGED"
                       protocol              = "HTTPS"
                     }
 
                     resource "google_compute_region_backend_service" "regional_external_alb" {
                       name                  = "regional-external-alb"
-                      region                = "me-central2"
+                      region                = "europe-west1"
                       load_balancing_scheme = "EXTERNAL_MANAGED"
                       protocol              = "HTTPS"
                     }
 
                     resource "google_compute_region_backend_service" "protected_internal_alb" {
                       name                  = "protected-internal-alb"
-                      region                = "me-central2"
+                      region                = "europe-west1"
                       load_balancing_scheme = "INTERNAL_MANAGED"
                       protocol              = "HTTPS"
                       security_policy       = google_compute_region_security_policy.internal_waf.id
@@ -183,7 +183,7 @@ class TestSAIFScanner(unittest.TestCase):
 
                     resource "google_compute_region_backend_service" "l4_internal_nlb" {
                       name                  = "l4-internal-nlb"
-                      region                = "me-central2"
+                      region                = "europe-west1"
                       load_balancing_scheme = "INTERNAL"
                       protocol              = "TCP"
                     }
@@ -286,7 +286,7 @@ class TestSAIFScanner(unittest.TestCase):
                         priority = 1000
                         match {
                           expr {
-                            expression = "origin.region_code != 'KW'"
+                            expression = "origin.region_code != 'US'"
                           }
                         }
                       }
@@ -311,7 +311,7 @@ class TestSAIFScanner(unittest.TestCase):
                         priority = 500
                         match {
                           expr {
-                            expression = "origin.region_code != 'KW'"
+                            expression = "origin.region_code != 'US'"
                           }
                         }
                       }
@@ -796,7 +796,7 @@ class TestSAIFScanner(unittest.TestCase):
 
                     resource "google_compute_region_security_policy" "regional_verbose" {
                       name   = "regional-verbose"
-                      region = "me-central2"
+                      region = "europe-west1"
                       type   = "CLOUD_ARMOR"
                       advanced_options_config {
                         log_level = "VERBOSE"
