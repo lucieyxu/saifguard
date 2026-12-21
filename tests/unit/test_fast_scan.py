@@ -402,6 +402,209 @@ class TestSAIFScanner(unittest.TestCase):
                 by_snippet,
             )
 
+    def test_terraform_cloud_armor_staged_waf_preview_and_combined_issues(self):
+        with tempfile.TemporaryDirectory(prefix="saif_ca_staged_") as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "staged.tf").write_text(
+                textwrap.dedent("""\
+                    resource "google_compute_security_policy" "staged_waf_rollout" {
+                      name = "staged-waf-rollout"
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 500
+                        match {
+                          expr {
+                            expression = "origin.region_code != 'US'"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1000
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('sqli-v422-stable', {'sensitivity': 2})"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1100
+                        preview  = true
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('xss-v422-stable', {'sensitivity': 2})"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1200
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('rce-v422-stable', {'sensitivity': 2})"
+                          }
+                        }
+                      }
+                    }
+
+                    resource "google_compute_security_policy" "both_rl_and_preview" {
+                      name = "both-rl-and-preview"
+
+                      rule {
+                        action   = "rate_based_ban"
+                        priority = 800
+                        match {
+                          versioned_expr = "SRC_IPS_V1"
+                          config {
+                            src_ip_ranges = ["*"]
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 900
+                        preview  = true
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('xss-v422-stable', {'sensitivity': 2})"
+                          }
+                        }
+                      }
+
+                      rule {
+                        action   = "deny(403)"
+                        priority = 1000
+                        match {
+                          expr {
+                            expression = "origin.region_code != 'US'"
+                          }
+                        }
+                      }
+                    }
+                """),
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            findings = scanner.scan()
+            prio_findings = [
+                f for f in findings if f.rule_id == "TF_CLOUD_ARMOR_RULE_PRIORITY_ORDER"
+            ]
+            # Zero findings on staged_waf_rollout; BOTH HIGH + MEDIUM on both_rl_and_preview
+            self.assertEqual(len(prio_findings), 2)
+            self.assertEqual({f.severity for f in prio_findings}, {"HIGH", "MEDIUM"})
+            for finding in prio_findings:
+                self.assertIn("both_rl_and_preview", finding.snippet)
+
+    def test_terraform_cloud_armor_regional_inline_and_cross_file_rules(self):
+        with tempfile.TemporaryDirectory(prefix="saif_ca_cross_") as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "regional_inline.tf").write_text(
+                textwrap.dedent("""\
+                    resource "google_compute_region_security_policy" "regional_inline_bad" {
+                      name   = "regional-inline-bad"
+                      region = "europe-west1"
+                      type   = "CLOUD_ARMOR"
+
+                      rules {
+                        action   = "rate_based_ban"
+                        priority = 900
+                        match {
+                          versioned_expr = "SRC_IPS_V1"
+                          config {
+                            src_ip_ranges = ["*"]
+                          }
+                        }
+                      }
+
+                      rules {
+                        action   = "deny(403)"
+                        priority = 1000
+                        match {
+                          expr {
+                            expression = "evaluatePreconfiguredWaf('sqli-v422-stable', {'sensitivity': 2})"
+                          }
+                        }
+                      }
+                    }
+                """),
+                encoding="utf-8",
+            )
+            (root / "policy_a.tf").write_text(
+                textwrap.dedent("""\
+                    resource "google_compute_region_security_policy" "split_policy" {
+                      name   = "split-policy"
+                      region = "europe-west1"
+                      type   = "CLOUD_ARMOR"
+                    }
+
+                    resource "google_compute_region_security_policy_rule" "ip_block" {
+                      region          = "europe-west1"
+                      security_policy = google_compute_region_security_policy.split_policy.name
+                      priority        = 1000
+                      action          = "deny(403)"
+                      match {
+                        versioned_expr = "SRC_IPS_V1"
+                        config {
+                          src_ip_ranges = ["203.0.113.0/24"]
+                        }
+                      }
+                    }
+                """),
+                encoding="utf-8",
+            )
+            (root / "rules_b.tf").write_text(
+                textwrap.dedent("""\
+                    # Offending standalone rule in a separate file
+                    resource "google_compute_region_security_policy_rule" "bad_preview" {
+                      region          = "europe-west1"
+                      security_policy = google_compute_region_security_policy.split_policy.name
+                      priority        = 900
+                      preview         = true
+                      action          = "deny(403)"
+                      match {
+                        expr {
+                          expression = "evaluatePreconfiguredWaf('xss-v422-stable', {'sensitivity': 2})"
+                        }
+                      }
+                    }
+
+                    # saifguard:ignore TF_CLOUD_ARMOR_RULE_PRIORITY_ORDER
+                    resource "google_compute_region_security_policy_rule" "suppressed_rl" {
+                      region          = "europe-west1"
+                      security_policy = google_compute_region_security_policy.split_policy.name
+                      priority        = 800
+                      action          = "rate_based_ban"
+                      match {
+                        versioned_expr = "SRC_IPS_V1"
+                        config {
+                          src_ip_ranges = ["*"]
+                        }
+                      }
+                    }
+                """),
+                encoding="utf-8",
+            )
+            scanner = SAIFScanner(root)
+            findings = scanner.scan()
+            prio_findings = [
+                f for f in findings if f.rule_id == "TF_CLOUD_ARMOR_RULE_PRIORITY_ORDER"
+            ]
+            # 1 for regional_inline_bad + 1 for bad_preview (suppressed_rl is suppressed on its own line)
+            self.assertEqual(len(prio_findings), 2)
+            by_file = {f.file_path: f for f in prio_findings}
+            self.assertIn("regional_inline.tf", by_file)
+            self.assertEqual(by_file["regional_inline.tf"].severity, "HIGH")
+            self.assertIn("rules_b.tf", by_file)
+            self.assertEqual(by_file["rules_b.tf"].severity, "MEDIUM")
+            self.assertEqual(by_file["rules_b.tf"].line_number, 2)
+            self.assertIn("bad_preview", by_file["rules_b.tf"].snippet)
+
     def test_terraform_cloud_armor_re2_capturing_groups_flagged(self):
         with tempfile.TemporaryDirectory(prefix="saif_ca_re2_") as tmp_dir:
             root = Path(tmp_dir)

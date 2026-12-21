@@ -115,6 +115,32 @@ CLOUD_ARMOR_PRECONFIGURED_RE = re.compile(
     r"""(?P<fn>evaluatePreconfigured(?:Waf|Expr))\(\s*(?P<quote>['"])(?P<rule>[^'"]+)(?P=quote)"""
 )
 
+EXPLICIT_IP_GEO_DENY_EXPR_RE = re.compile(
+    r"\b(?:origin\.(?:region_code|ip|asn)|inIpRange|evaluateThreatIntelligence)\b"
+)
+
+
+def _is_explicit_ip_or_geo_deny_rule(rule: dict[str, Any]) -> bool:
+  """Return True if a non-default enforced deny rule blocks by IP/CIDR/geo/origin (not OWASP WAF)."""
+  if rule.get("preview"):
+    return False
+  act = str(rule.get("action", "")).lower()
+  prio = int(rule.get("priority", 2147483647))
+  if not act.startswith("deny") or prio >= 2147483647:
+    return False
+  match_obj = rule.get("match") or {}
+  expr_val = (match_obj.get("expr") or {}).get("expression", "")
+  if isinstance(expr_val, str) and CLOUD_ARMOR_PRECONFIGURED_RE.search(
+      expr_val
+  ):
+    return False
+  src_ranges = (match_obj.get("config") or {}).get("srcIpRanges") or []
+  if src_ranges or match_obj.get("versionedExpr") == "SRC_IPS_V1":
+    return True
+  return bool(
+      isinstance(expr_val, str) and EXPLICIT_IP_GEO_DENY_EXPR_RE.search(expr_val)
+  )
+
 OWASP_CRS_OUTDATED_RULE_RE = re.compile(
     r"^(?P<category>sqli|xss|lfi|rfi|rce|methodenforcement|scannerdetection|"
     r"protocolattack|php|sessionfixation|java|nodejs|generic)"
@@ -948,13 +974,16 @@ class GCPProjectScanner:
             int(r.get("priority", 2147483647)) for r in raw_rules
         }
         enforced_denies: list[int] = []
+        explicit_ip_geo_denies: list[int] = []
         for rule in raw_rules:
           act = str(rule.get("action", "")).lower()
           if not rule.get("preview") and act.startswith("deny"):
-            enforced_denies.append(int(rule.get("priority", 2147483647)))
+            prio_val = int(rule.get("priority", 2147483647))
+            enforced_denies.append(prio_val)
+            if _is_explicit_ip_or_geo_deny_rule(rule):
+              explicit_ip_geo_denies.append(prio_val)
         if enforced_denies:
           non_default_denies = [p for p in enforced_denies if p < 2147483647]
-          flagged_prio_issue = False
           for rule in raw_rules:
             act = str(rule.get("action", "")).lower()
             prio = int(rule.get("priority", 2147483647))
@@ -1005,14 +1034,14 @@ class GCPProjectScanner:
                         url=console_url,
                     )
                 )
-                flagged_prio_issue = True
-                break
-          if not flagged_prio_issue and non_default_denies:
+          if explicit_ip_geo_denies:
             for rule in raw_rules:
               if not rule.get("preview"):
                 continue
               prio = int(rule.get("priority", 2147483647))
-              later_denies = sorted(p for p in non_default_denies if p > prio)
+              later_denies = sorted(
+                  p for p in explicit_ip_geo_denies if p > prio
+              )
               if later_denies:
                 alerts.append("GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER")
                 self.findings.append(
@@ -1024,14 +1053,14 @@ class GCPProjectScanner:
                         category="Network & WAF",
                         title=(
                             "Cloud Armor Preview Rule Placed Ahead of Enforced"
-                            " Deny Rules"
+                            " IP/Geo Deny Rules"
                         ),
                         description=(
                             f"Security policy '{policy_name}' places preview"
-                            f" rule at priority {prio} ahead of enforced deny"
-                            f" rule(s) at {later_denies}; load balancer logs"
-                            " will evaluate and log preview matches on"
-                            " otherwise blocked traffic."
+                            f" rule at priority {prio} ahead of enforced"
+                            f" IP/geo deny rule(s) at {later_denies}; load"
+                            " balancer logs will evaluate and log preview"
+                            " matches on otherwise blocked traffic."
                         ),
                         remediation=(
                             "Place preview/WAF rules at a numerically higher"
@@ -1043,7 +1072,6 @@ class GCPProjectScanner:
                         url=console_url,
                     )
                 )
-                break
 
         # Rule 1d: GCP_CLOUD_ARMOR_VERBOSE_LOGGING (advisory LOW)
         adv_opts = inner.get("advancedOptionsConfig") or {}
