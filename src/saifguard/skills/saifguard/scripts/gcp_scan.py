@@ -868,11 +868,18 @@ class GCPProjectScanner:
             inner.get("loadBalancingScheme", "EXTERNAL")
         ).upper()
         sec_policy = inner.get("securityPolicy", "")
-        is_external = "EXTERNAL" in load_balancing_scheme
-        is_internal_alb = load_balancing_scheme == "INTERNAL_MANAGED"
+        region = _extract_compute_region(res_name, location)
+        # Regional L7 Cloud Armor backend policies (`--type=CLOUD_ARMOR`) apply
+        # to managed ALBs (`EXTERNAL_MANAGED`, `INTERNAL_MANAGED`), not L4
+        # passthrough `EXTERNAL`/`INTERNAL` NLBs.
+        if region:
+          is_external = load_balancing_scheme == "EXTERNAL_MANAGED"
+          is_internal_alb = load_balancing_scheme == "INTERNAL_MANAGED"
+        else:
+          is_external = "EXTERNAL" in load_balancing_scheme
+          is_internal_alb = False
         if (is_external or is_internal_alb) and not sec_policy:
           alerts.append("GCP_CLOUD_ARMOR_MISSING")
-          region = _extract_compute_region(res_name, location)
           scope_flag = f"--region={region}" if region else "--global"
           create_flags = (
               f"--region={region} --type=CLOUD_ARMOR" if region else ""

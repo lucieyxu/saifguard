@@ -431,8 +431,8 @@ class TestGCPProjectScanner(unittest.TestCase):
                     [
                         {
                             "assetType": "compute.googleapis.com/BackendService",
-                            "name": "//compute.googleapis.com/projects/example-project/regions/me-central2/backendServices/apigee-ilb-backend",
-                            "location": "me-central2",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/europe-west1/backendServices/apigee-ilb-backend",
+                            "location": "europe-west1",
                             "resource": {
                                 "data": {
                                     "name": "apigee-ilb-backend",
@@ -443,8 +443,20 @@ class TestGCPProjectScanner(unittest.TestCase):
                         },
                         {
                             "assetType": "compute.googleapis.com/BackendService",
-                            "name": "//compute.googleapis.com/projects/example-project/regions/me-central2/backendServices/l4-passthrough-nlb",
-                            "location": "me-central2",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/europe-west1/backendServices/regional-ext-alb",
+                            "location": "europe-west1",
+                            "resource": {
+                                "data": {
+                                    "name": "regional-ext-alb",
+                                    "loadBalancingScheme": "EXTERNAL_MANAGED",
+                                    "protocol": "HTTPS",
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "compute.googleapis.com/BackendService",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/europe-west1/backendServices/l4-passthrough-nlb",
+                            "location": "europe-west1",
                             "resource": {
                                 "data": {
                                     "name": "l4-passthrough-nlb",
@@ -455,14 +467,26 @@ class TestGCPProjectScanner(unittest.TestCase):
                         },
                         {
                             "assetType": "compute.googleapis.com/BackendService",
-                            "name": "//compute.googleapis.com/projects/example-project/regions/me-central2/backendServices/protected-ilb",
-                            "location": "me-central2",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/europe-west1/backendServices/l4-external-nlb",
+                            "location": "europe-west1",
+                            "resource": {
+                                "data": {
+                                    "name": "l4-external-nlb",
+                                    "loadBalancingScheme": "EXTERNAL",
+                                    "protocol": "TCP",
+                                }
+                            },
+                        },
+                        {
+                            "assetType": "compute.googleapis.com/BackendService",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/europe-west1/backendServices/protected-ilb",
+                            "location": "europe-west1",
                             "resource": {
                                 "data": {
                                     "name": "protected-ilb",
                                     "loadBalancingScheme": "INTERNAL_MANAGED",
                                     "protocol": "HTTPS",
-                                    "securityPolicy": "projects/example-project/regions/me-central2/securityPolicies/internal-waf",
+                                    "securityPolicy": "projects/example-project/regions/europe-west1/securityPolicies/internal-waf",
                                 }
                             },
                         },
@@ -492,13 +516,20 @@ class TestGCPProjectScanner(unittest.TestCase):
                 for f in result["findings"]
                 if f["rule_id"] == "GCP_CLOUD_ARMOR_MISSING"
             ]
-            self.assertEqual(len(armor_findings), 1)
-            finding = armor_findings[0]
-            self.assertEqual(finding["severity"], "HIGH")
-            self.assertIn("apigee-ilb-backend", finding["location"])
-            self.assertIn("--region=me-central2", finding["remediation"])
-            self.assertIn("--type=CLOUD_ARMOR", finding["remediation"])
-            self.assertNotIn("--global", finding["remediation"])
+            # Only INTERNAL_MANAGED and EXTERNAL_MANAGED regional ALBs are flagged for L7 CLOUD_ARMOR;
+            # regional L4 passthrough EXTERNAL and INTERNAL NLBs are excluded.
+            self.assertEqual(len(armor_findings), 2)
+            by_name = {f["location"].split("/")[-1]: f for f in armor_findings}
+            self.assertIn("apigee-ilb-backend", by_name)
+            self.assertIn("regional-ext-alb", by_name)
+            self.assertNotIn("l4-external-nlb", by_name)
+            self.assertNotIn("l4-passthrough-nlb", by_name)
+            self.assertEqual(by_name["apigee-ilb-backend"]["severity"], "HIGH")
+            self.assertEqual(by_name["regional-ext-alb"]["severity"], "CRITICAL")
+            for finding in armor_findings:
+                self.assertIn("--region=europe-west1", finding["remediation"])
+                self.assertIn("--type=CLOUD_ARMOR", finding["remediation"])
+                self.assertNotIn("--global", finding["remediation"])
 
     def test_gcp_scan_flags_cloud_armor_priority_ordering_issues(self):
         with tempfile.TemporaryDirectory(prefix="saif_gcp_prio_") as tmp:
