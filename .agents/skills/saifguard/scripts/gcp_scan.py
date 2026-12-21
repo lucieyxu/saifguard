@@ -172,6 +172,119 @@ def _extract_compute_region(resource_name: str, location: str) -> str | None:
   return None
 
 
+def _pick_unused_rate_limit_priority(
+    existing_priorities: set[int], non_default_denies: list[int]
+) -> int:
+  """Pick an unused priority strictly above all non-default deny rules."""
+  highest_deny = max(non_default_denies, default=1000)
+  candidate = max(5000, ((highest_deny // 1000) + 1) * 1000)
+  while candidate in existing_priorities and candidate < 2147483646:
+    candidate += 100
+  if candidate in existing_priorities or candidate >= 2147483647:
+    candidate = max(highest_deny + 1, 1)
+    while candidate in existing_priorities and candidate < 2147483646:
+      candidate += 1
+  return candidate
+
+
+def _build_rate_limit_recreate_remediation(
+    policy_name: str,
+    region_flag_part: str,
+    old_priority: int,
+    rule: dict[str, Any],
+    existing_priorities: set[int],
+    non_default_denies: list[int],
+    project_id: str,
+) -> str:
+  """Build a complete GA gcloud recreate/delete remediation or safe fallback steps."""
+  target_prio = _pick_unused_rate_limit_priority(
+      existing_priorities, non_default_denies
+  )
+  action_cli = str(rule.get("action", "throttle")).lower().replace("_", "-")
+  match_obj = rule.get("match") or {}
+  src_ranges = (match_obj.get("config") or {}).get("srcIpRanges") or []
+  expr_val = (match_obj.get("expr") or {}).get("expression", "")
+
+  match_flag = ""
+  if src_ranges:
+    joined_ranges = ",".join(str(r) for r in src_ranges)
+    match_flag = f'--src-ip-ranges="{joined_ranges}"'
+  elif isinstance(expr_val, str) and expr_val.strip():
+    escaped = expr_val.strip().replace('"', '\\"')
+    match_flag = f'--expression="{escaped}"'
+
+  rl_opts = rule.get("rateLimitOptions") or {}
+  rl_thresh = rl_opts.get("rateLimitThreshold") or {}
+  count = rl_thresh.get("count")
+  interval = rl_thresh.get("intervalSec")
+  conform = str(rl_opts.get("conformAction", "allow")).lower()
+  exceed_raw = str(rl_opts.get("exceedAction", "")).lower()
+  exceed_cli = re.sub(r"deny\((\d+)\)", r"deny-\1", exceed_raw)
+  enforce_key = str(rl_opts.get("enforceOnKey", "")).lower().replace("_", "-")
+  enforce_key_name = rl_opts.get("enforceOnKeyName")
+  ban_duration = rl_opts.get("banDurationSec")
+  ban_thresh = rl_opts.get("banThreshold") or {}
+  ban_count = ban_thresh.get("count")
+  ban_interval = ban_thresh.get("intervalSec")
+
+  has_required_fields = bool(
+      match_flag
+      and count is not None
+      and interval is not None
+      and exceed_cli
+      and (
+          action_cli != "rate-based-ban"
+          or (ban_duration is not None and enforce_key)
+      )
+  )
+  if has_required_fields:
+    cmd_parts = [
+        f"gcloud compute security-policies rules create {target_prio}",
+        f"--security-policy={policy_name}{region_flag_part}",
+        f"--action={action_cli}",
+        match_flag,
+        f"--rate-limit-threshold-count={count}",
+        f"--rate-limit-threshold-interval-sec={interval}",
+        f"--conform-action={conform}",
+        f"--exceed-action={exceed_cli}",
+    ]
+    if enforce_key:
+      cmd_parts.append(f"--enforce-on-key={enforce_key}")
+    if enforce_key_name:
+      cmd_parts.append(f'--enforce-on-key-name="{enforce_key_name}"')
+    if ban_duration is not None:
+      cmd_parts.append(f"--ban-duration-sec={ban_duration}")
+    if ban_count is not None and ban_interval is not None:
+      cmd_parts.append(f"--ban-threshold-count={ban_count}")
+      cmd_parts.append(f"--ban-threshold-interval-sec={ban_interval}")
+    cmd_parts.append(f"--project={project_id}")
+    create_cmd = " \\\n  ".join(cmd_parts)
+    delete_cmd = (
+        f"gcloud compute security-policies rules delete {old_priority}"
+        f" --security-policy={policy_name}{region_flag_part}"
+        f" --project={project_id}"
+    )
+    return (
+        f"Recreate the `{action_cli}` rule at unused priority `{target_prio}`"
+        " (after all deny/WAF rules) and remove priority"
+        f" `{old_priority}`:\n```bash\n{create_cmd}\n{delete_cmd}\n```"
+    )
+
+  describe_cmd = (
+      f"gcloud compute security-policies rules describe {old_priority}"
+      f" --security-policy={policy_name}{region_flag_part}"
+      f" --project={project_id}"
+  )
+  return (
+      f"Inspect priority `{old_priority}` (`{describe_cmd}`) to copy its"
+      f" `--action={action_cli}`, match selector, `--rate-limit-threshold-*`,"
+      " `--conform-action`, `--exceed-action`, `--enforce-on-key`, and"
+      " `--ban-duration-sec` / `--ban-threshold-*` settings; recreate the rule"
+      f" at unused priority `{target_prio}` (after all deny/WAF rules), then"
+      f" delete priority `{old_priority}`."
+  )
+
+
 def build_console_url(
     asset_type: str, resource_name: str, project_id: str
 ) -> str:
@@ -831,6 +944,9 @@ class GCPProjectScanner:
           )
 
         # Rule 1c: GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER
+        existing_priorities: set[int] = {
+            int(r.get("priority", 2147483647)) for r in raw_rules
+        }
         enforced_denies: list[int] = []
         for rule in raw_rules:
           act = str(rule.get("action", "")).lower()
@@ -857,6 +973,15 @@ class GCPProjectScanner:
               bypassed = sorted(p for p in enforced_denies if p > prio)
               if bypassed:
                 alerts.append("GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER")
+                remediation_text = _build_rate_limit_recreate_remediation(
+                    policy_name=policy_name,
+                    region_flag_part=region_flag_part,
+                    old_priority=prio,
+                    rule=rule,
+                    existing_priorities=existing_priorities,
+                    non_default_denies=non_default_denies,
+                    project_id=self.project_id,
+                )
                 self.findings.append(
                     SAIFFinding(
                         rule_id="GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER",
@@ -875,14 +1000,7 @@ class GCPProjectScanner:
                             " `conform_action=allow` short-circuits and"
                             " bypasses subsequent deny/WAF rules."
                         ),
-                        remediation=(
-                            "Recreate the rate-limiting rule at a numerically"
-                            " higher priority (e.g., 5000+) after all deny/WAF"
-                            " rules using `gcloud compute security-policies"
-                            f" rules create 5000 --security-policy={policy_name}"
-                            f"{region_flag_part} --project={self.project_id}`"
-                            f" and delete priority {prio}."
-                        ),
+                        remediation=remediation_text,
                         location=res_name,
                         url=console_url,
                     )

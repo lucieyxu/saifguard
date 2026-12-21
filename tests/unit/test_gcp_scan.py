@@ -615,6 +615,124 @@ class TestGCPProjectScanner(unittest.TestCase):
             by_loc = {f["location"].split("/")[-1]: f for f in prio_findings}
             self.assertEqual(by_loc["short-circuit-policy"]["severity"], "HIGH")
             self.assertEqual(by_loc["preview-ordering-policy"]["severity"], "MEDIUM")
+            # Sparse rule without rateLimitOptions should not emit a broken incomplete rules create
+            sparse_rem = by_loc["short-circuit-policy"]["remediation"]
+            self.assertIn("rules describe 900", sparse_rem)
+            self.assertNotIn("rules create 5000 --security-policy", sparse_rem)
+
+    def test_gcp_scan_rate_limit_recreate_cmd_populates_flags_and_avoids_collision(
+        self,
+    ):
+        with tempfile.TemporaryDirectory(prefix="saif_gcp_rl_cmd_") as tmp:
+            tmp_dir = Path(tmp)
+            assets_path = tmp_dir / "assets.json"
+            iam_path = tmp_dir / "iam.json"
+            ma_path = tmp_dir / "ma.json"
+            assets_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "assetType": "compute.googleapis.com/SecurityPolicy",
+                            "name": "//compute.googleapis.com/projects/example-project/regions/europe-west1/securityPolicies/rl-collision-policy",
+                            "location": "europe-west1",
+                            "resource": {
+                                "data": {
+                                    "name": "rl-collision-policy",
+                                    "rules": [
+                                        {
+                                            "priority": 900,
+                                            "action": "rate_based_ban",
+                                            "match": {
+                                                "versionedExpr": "SRC_IPS_V1",
+                                                "config": {"srcIpRanges": ["*"]},
+                                            },
+                                            "rateLimitOptions": {
+                                                "conformAction": "allow",
+                                                "exceedAction": "deny(429)",
+                                                "enforceOnKey": "IP",
+                                                "banDurationSec": 600,
+                                                "rateLimitThreshold": {
+                                                    "count": 100,
+                                                    "intervalSec": 60,
+                                                },
+                                                "banThreshold": {
+                                                    "count": 500,
+                                                    "intervalSec": 60,
+                                                },
+                                            },
+                                        },
+                                        {
+                                            "priority": 1000,
+                                            "action": "deny(403)",
+                                            "match": {
+                                                "expr": {
+                                                    "expression": "evaluatePreconfiguredWaf('sqli-v422-stable')"
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "priority": 5000,
+                                            "action": "allow",
+                                            "match": {
+                                                "versionedExpr": "SRC_IPS_V1",
+                                                "config": {
+                                                    "srcIpRanges": ["10.0.0.0/8"]
+                                                },
+                                            },
+                                        },
+                                        {
+                                            "priority": 2147483647,
+                                            "action": "allow",
+                                            "match": {
+                                                "versionedExpr": "SRC_IPS_V1",
+                                                "config": {"srcIpRanges": ["*"]},
+                                            },
+                                        },
+                                    ],
+                                }
+                            },
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            iam_path.write_text("[]", encoding="utf-8")
+            ma_path.write_text(
+                json.dumps(
+                    {
+                        "templates": [{"name": "t1"}],
+                        "floor_settings": [{"enableFloorSettingEnforcement": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = scan_gcp_project(
+                project_id="example-project",
+                mock_assets_path=str(assets_path),
+                mock_iam_path=str(iam_path),
+                mock_model_armor_path=str(ma_path),
+            )
+            prio_findings = [
+                f
+                for f in result["findings"]
+                if f["rule_id"] == "GCP_CLOUD_ARMOR_RULE_PRIORITY_ORDER"
+            ]
+            self.assertEqual(len(prio_findings), 1)
+            rem = prio_findings[0]["remediation"]
+            # Priority 5000 is already occupied, so next free priority 5100 is chosen
+            self.assertIn("rules create 5100", rem)
+            self.assertIn("--region=europe-west1", rem)
+            self.assertIn("--action=rate-based-ban", rem)
+            self.assertIn('--src-ip-ranges="*"', rem)
+            self.assertIn("--rate-limit-threshold-count=100", rem)
+            self.assertIn("--rate-limit-threshold-interval-sec=60", rem)
+            self.assertIn("--conform-action=allow", rem)
+            self.assertIn("--exceed-action=deny-429", rem)
+            self.assertIn("--enforce-on-key=ip", rem)
+            self.assertIn("--ban-duration-sec=600", rem)
+            self.assertIn("--ban-threshold-count=500", rem)
+            self.assertIn("--ban-threshold-interval-sec=60", rem)
+            self.assertIn("rules delete 900", rem)
 
     def test_gcp_scan_flags_cloud_armor_verbose_logging_as_low(self):
         with tempfile.TemporaryDirectory(prefix="saif_gcp_log_") as tmp:
