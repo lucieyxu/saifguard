@@ -45,10 +45,16 @@ resource "google_compute_security_policy" "ai_armor_policy" {
       }
     }
     rate_limit_options {
-      conform_action = "allow"
-      exceed_action  = "deny(429)"
+      conform_action   = "allow"
+      exceed_action    = "deny(429)"
+      enforce_on_key   = "IP"
+      ban_duration_sec = 600
       rate_limit_threshold {
         count        = 100
+        interval_sec = 60
+      }
+      ban_threshold {
+        count        = 500
         interval_sec = 60
       }
     }

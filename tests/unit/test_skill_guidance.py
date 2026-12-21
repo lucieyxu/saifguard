@@ -55,6 +55,10 @@ class TestSkillGuidance(unittest.TestCase):
         waf_idx = pillar1.index("sqli-v422-stable")
         rl_idx = pillar1.index('action   = "rate_based_ban"')
         self.assertLess(waf_idx, rl_idx)
+        # Verify required Cloud Armor rate_based_ban options are present
+        self.assertIn('enforce_on_key   = "IP"', pillar1)
+        self.assertIn("ban_duration_sec", pillar1)
+        self.assertIn("ban_threshold", pillar1)
 
     def test_cloud_armor_documents_re2_non_capturing_groups(self) -> None:
         pillar1 = (REFS_DIR / "saif_pillar_1_foundations_iac.md").read_text(
